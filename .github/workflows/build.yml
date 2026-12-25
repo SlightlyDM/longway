@@ -1,0 +1,86 @@
+# Builds the Texas road data and puts the app online.
+# Runs when files change, on the 3rd of each month for fresh roads, or from the Actions tab.
+name: Build Long Way
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      fresh:
+        description: Rebuild the road data even if a recent copy is saved
+        type: boolean
+        default: false
+  schedule:
+    - cron: "23 9 3 * *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+
+      # first, so a missing Pages setting stops the run right away: Settings > Pages > Source: GitHub Actions
+      - uses: actions/configure-pages@v6
+
+      - id: when
+        run: echo "month=$(date +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      # changing the app alone reuses this month's roads, which takes a couple of minutes instead of a full build
+      - id: roads
+        if: ${{ !inputs.fresh }}
+        uses: actions/cache/restore@v5
+        with:
+          path: site/data
+          key: roads-${{ hashFiles('build/*') }}-${{ steps.when.outputs.month }}
+
+      - uses: actions/setup-python@v6
+        if: steps.roads.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.13"
+
+      - name: Download Texas and score every road
+        if: steps.roads.outputs.cache-hit != 'true'
+        run: |
+          pip install -q -r build/requirements.txt
+          mkdir -p cache
+          curl -fL --retry 5 --retry-delay 20 -o cache/texas.osm.pbf https://download.geofabrik.de/north-america/us/texas/texas-latest.osm.pbf
+          ls -lh cache
+          python build/build_data.py --pbf cache/texas.osm.pbf --out site --region Texas --cache cache --ocean download
+          du -sh site/data/*
+
+      - name: Keep the road data for quicker app updates
+        if: steps.roads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: site/data
+          key: roads-${{ hashFiles('build/*') }}-${{ steps.when.outputs.month }}${{ inputs.fresh && format('-{0}', github.run_id) || '' }}
+
+      - name: Add the app
+        run: |
+          cp -r app/. site/
+          sed -i "s/__VERSION__/${GITHUB_SHA::10}/" site/sw.js
+          size=$(du -sm site | cut -f1); echo "site is $size MB"
+          if [ "$size" -gt 980 ]; then echo "::error::Too big for GitHub Pages (1 GB limit)"; exit 1; fi
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5
+        with:
+          timeout: 1800000
