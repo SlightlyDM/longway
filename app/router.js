@@ -10,7 +10,7 @@
 (function (root) {
 'use strict';
 const LW = root.LW = root.LW || {};
-const F = LW.FLAG = { ONEWAY: 1, LINK: 2, TOLL: 4, ROUNDABOUT: 8, UNPAVED: 16, SURFUNK: 32, URBAN: 64, COUNT: 128, FORD: 256, BRIDGE: 512, POSTED: 1024 };
+const F = LW.FLAG = { ONEWAY: 1, LINK: 2, TOLL: 4, ROUNDABOUT: 8, UNPAVED: 16, SURFUNK: 32, URBAN: 64, COUNT: 128, FORD: 256, BRIDGE: 512, POSTED: 1024, FRONT: 2048 };
 const FERRY = 8, INF = Infinity, RAD = Math.PI / 180;
 
 const hav = LW.hav = (lat1, lon1, lat2, lon2) => {
@@ -34,6 +34,7 @@ LW.fun = function (C, H, Q, S, mph, cls, flg, sigKm, w) {
   const quiet = Math.max(.1, 1 - .65 * w.quiet * (1 - Q));
   let k = CLS_K[cls];
   if (flg & F.LINK) k *= .2;
+  if (flg & F.FRONT) k *= .25;
   if (flg & F.URBAN) k *= .75;
   if ((flg & F.SURFUNK) && cls >= 5) k *= .85;
   if (flg & F.UNPAVED) k *= .7;

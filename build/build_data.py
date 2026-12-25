@@ -52,8 +52,9 @@ DEF_SPEED = np.array([[70, 65], [65, 55], [60, 45], [60, 40], [55, 35],
 DEF_AADT = np.array([[40000, 120000], [14000, 45000], [6000, 25000],
                      [2200, 14000], [800, 7000], [200, 2500], [150, 900],
                      [100, 400], [100, 100]], np.float32)
-F_ONEWAY, F_LINK, F_TOLL, F_ROUNDABOUT, F_UNPAVED, F_SURFUNK, F_URBAN, F_COUNT, F_FORD, F_BRIDGE, F_POSTED = (
-    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
+F_ONEWAY, F_LINK, F_TOLL, F_ROUNDABOUT, F_UNPAVED, F_SURFUNK, F_URBAN, F_COUNT, F_FORD, F_BRIDGE, F_POSTED, F_FRONT = (
+    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+FRONTAGE = re.compile(r"\b(frontage|feeder|service|access)\s+(road|rd)\b", re.I)
 
 UNPAVED = {"unpaved", "gravel", "dirt", "ground", "earth", "sand", "fine_gravel",
            "compacted", "grass", "mud", "rock", "pebblestone", "clay", "caliche"}
@@ -152,6 +153,8 @@ def read_ways(path, kmh):
         except ValueError:
             lanes.append(0)
         nm = t.get("name") or ""
+        if FRONTAGE.search(nm):
+            flg[-1] |= F_FRONT
         if hw and hw.endswith("_link") and not nm:
             d = t.get("destination:ref") or t.get("destination")
             nm = ("toward " + d.split(";")[0]) if d else ""
@@ -323,7 +326,7 @@ def score_ways(off, X, Y, vlim, bridge, eoff, es, et, dem, ox, oy, demz,
                 if da < -math.pi: da += 2 * math.pi
                 kappa = abs(da) / (hh * ds)
             lat_acc = v * v * kappa
-            e[i] = min(1.0, max(0.0, (lat_acc - 0.5) / 2.0))
+            e[i] = min(1.0, max(0.0, (lat_acc - 0.8) / 3.2))
             vc = math.sqrt(3.2 / kappa) if kappa > 1e-6 else 1e3
             inv[i] = 1.0 / max(3.5, min(v * 0.97, vc))
         # blend each spot with its surroundings (+-250 m) so one lone bend on a
@@ -372,7 +375,7 @@ def score_ways(off, X, Y, vlim, bridge, eoff, es, et, dem, ox, oy, demz,
                     if dz > 0: u += dz
                     else: dd -= dz
                 cnt += 1
-            C[g] = min(1.0, (c / cnt) / 0.42)
+            C[g] = min(1.0, (c / cnt) / 0.38)
             T[g] = L[g] * t / cnt
             H[g] = min(1.0, max(0.0, hl / max(30.0, (i1 - i0) * ds) - 0.008) / 0.037)
             S[g] = sc / cnt
@@ -435,6 +438,7 @@ def fun_score(C, H, Q, S, mph, cls, flg, sig_km):
     quiet = 1 - 0.65 * (1 - Q)
     k = np.array([.05, .6, .9, 1, 1, 1, .7, .1, 0])[cls]
     k = np.where(flg & F_LINK, k * .2, k)
+    k = np.where(flg & F_FRONT, k * .25, k)
     k = np.where((flg & F_URBAN) > 0, k * .75, k)
     k = np.where((flg & F_SURFUNK) > 0, np.where(cls >= 5, k * .85, k), k)
     k = np.where((flg & F_UNPAVED) > 0, k * .7, k)
@@ -798,7 +802,26 @@ def main():
     with open(f"{out}/manifest.json", "w") as f:
         json.dump(manifest, f, separators=(",", ":"))
     log(f"{manifest['roadKm']:,} km of road, {manifest['funKm']:,} km of it scoring over 50")
-    # the ten best stretches: an eyeball check that the scoring makes sense
+    # known roads, good and dull, as a check that the scoring makes sense
+    ref_of = np.array([lab_list[k][0] for k in range(len(lab_list))], dtype=object)
+    name_of = np.array([lab_list[k][1] for k in range(len(lab_list))], dtype=object)
+    x0, y0 = W.x[es], W.y[es]
+    log("known roads: score, miles, then curves / hills / quiet / scenery / limit")
+    for want in ("RM 335", "RM 336", "RM 337", "RM 470", "RM 2769", "RM 1431", "FM 170", "FM 1486", "FM 149", "FM 1097", "FM 1774", "FM 1375", "FM 2854",
+                 "FM 1488", "FM 1960", "FM 390", "FM 50", "TX 105", "TX 118", "TX 16", "I 45", "I 10", "=Cow Creek Road", "=Lime Creek Road", "=River Road", "=Park Road 1C"):
+        ids = np.flatnonzero(name_of == want[1:]) if want[0] == "=" else np.flatnonzero(ref_of == want)
+        m = np.isin(elab, ids) & keep & ((cls < 6) | (want[0] == "="))
+        if m.any():
+            wt = L[m] / L[m].sum()
+            log(f"   {want.strip('='):16s} {100 * (F[m] * wt).sum():3.0f}  {L[m].sum() / 1609:6.1f} mi   " + " / ".join(f"{100 * (v[m] * wt).sum():.0f}" for v in (C, H, Q, S)) + f" / {(mph[m] * wt).sum():.0f}")
+    for city, cy, cx in (("Houston", 30.0, -95.45), ("Austin", 30.3, -97.8), ("San Antonio", 29.5, -98.5), ("Dallas", 32.8, -96.8), ("Alpine", 30.3, -103.6)):
+        near = ok & (np.hypot((x0 - cx) * .866, y0 - cy) < .87) & (F > .3)
+        d = defaultdict(lambda: [0.0, 0.0])
+        for e in np.flatnonzero(near).tolist():
+            b = d[elab[e]]; b[0] += float(L[e]); b[1] += float(L[e] * F[e])
+        t = sorted(((v[1] / v[0], v[0], lab_list[k]) for k, v in d.items() if v[0] > 4000 and any(lab_list[k])), reverse=True)[:14]
+        log(f"best within 60 miles of {city}: " + "; ".join(f"{k[0] or k[1]} {s * 100:.0f} ({l / 1609:.0f} mi)" for s, l, k in t))
+    # the best stretches statewide
     best = defaultdict(lambda: [0.0, 0.0])
     for e in np.flatnonzero(ok & (F > .35)).tolist():
         b = best[lab_list[elab[e]]]
