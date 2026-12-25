@@ -33,9 +33,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      # first, so a missing Pages setting stops the run right away: Settings > Pages > Source: GitHub Actions
-      - uses: actions/configure-pages@v6
-
       - id: when
         run: echo "month=$(date +%Y-%m)" >> "$GITHUB_OUTPUT"
 
@@ -77,6 +74,8 @@ jobs:
           size=$(du -sm site | cut -f1); echo "site is $size MB"
           if [ "$size" -gt 980 ]; then echo "::error::Too big for GitHub Pages (1 GB limit)"; exit 1; fi
 
+      # needs Settings > Pages > Source: GitHub Actions. The roads are saved by now, so a retry is quick
+      - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
