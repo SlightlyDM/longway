@@ -344,16 +344,16 @@ class Planner {
 
   /* total time and fun of a full list of segments. Fun on a road only counts the first time. */
   measure(ds, s, t) {
-    const T = this.T, f = this.f, seen = new Set(); let time = 0, fun = 0, dull = 0, rep = 0;
+    const T = this.T, f = this.f, seen = new Set(); let time = 0, fun = 0, dull = 0, rep = 0, bad = 0;
     for (let i = 0; i < ds.length; i++) {
       const e = ds[i] >> 1; let k = 1;
       if (i === 0 && s) k = ds[i] & 1 ? s.r : 1 - s.r;
       if (i === ds.length - 1 && t) k = i === 0 && s ? Math.abs(t.r - s.r) : (ds[i] & 1 ? 1 - t.r : t.r);
-      const x = T[e] * k; time += x;
+      const x = T[e] * k, m = this.av[e]; time += x; if (m > 1) bad += x * (m >= 6 ? 4 : (m - 1) * .5);      // gravel, tolls and so on, when avoiding them
       if (seen.has(e)) { rep += x; dull += x; } else { const v = worth(f[e]); fun += x * v; dull += x * (1 - v); seen.add(e); }
       if (i) { const c = this.turn(ds[i - 1], ds[i]); time += c === INF ? 60 : c; }
     }
-    return { time, fun, dull, rep, J: fun - .06 * dull - 1.15 * rep };
+    return { time, fun, dull, rep, J: fun - .06 * dull - 1.15 * rep - bad };
   }
 
   /* strings together neighboring high-scoring segments into stretches worth a detour */

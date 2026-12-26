@@ -351,10 +351,12 @@ def score_ways(off, X, Y, vlim, bridge, eoff, es, et, dem, ox, oy, demz,
         cel = np.zeros(m + 1)
         for i in range(m):
             cel[i + 1] = cel[i] + el[i]
-        se = np.zeros(m)
+        se = np.zeros(m); sl2 = np.zeros(m)     # second one is smoother: climb totals add up every wiggle
         for i in range(m):
             i0, i1 = max(0, i - q), min(m, i + q + 1)
             se[i] = (cel[i1] - cel[i0]) / (i1 - i0)
+            i0, i1 = max(0, i - 3 * q), min(m, i + 3 * q + 1)
+            sl2[i] = (cel[i1] - cel[i0]) / (i1 - i0)
         for g in range(eoff[w], eoff[w + 1]):
             d0, d1 = d[es[g] - a], d[et[g] - a]
             L[g] = d1 - d0
@@ -370,8 +372,8 @@ def score_ways(off, X, Y, vlim, bridge, eoff, es, et, dem, ox, oy, demz,
                 sc += (1.0 - built) * min(1.0, 0.2 + (0.5 if f & 2 else 0.0) + (0.45 if f & 4 else 0.0))
                 ub += built
                 if i > i0:
-                    dz = se[i] - se[i - 1]
-                    hl += abs(dz)
+                    hl += abs(se[i] - se[i - 1])
+                    dz = sl2[i] - sl2[i - 1]
                     if dz > 0: u += dz
                     else: dd -= dz
                 cnt += 1
@@ -596,6 +598,7 @@ def main():
     ix = np.clip(((W.x[mid] - bbox[0]) / RES).astype(int), 0, gw - 1)
     iy = np.clip(((bbox[3] - W.y[mid]) / RES).astype(int), 0, gh - 1)
     urban_mid = (land[iy, ix] & 1) > 0
+    near_streets = dens[iy // 5, ix // 5].copy()               # km of small street per km2 around each segment
     del mid
 
     # ---- TxDOT traffic counts, posted limits and surface
@@ -621,6 +624,11 @@ def main():
     np.maximum.at(tx_way, ew, tx_spd.astype(np.float32))
     urb_way = np.add.reduceat(urban_mid.astype(np.float32), first) / np.diff(eoff) > .5
     way_spd = np.where(way_spd > 0, way_spd, np.where(tx_way >= 15, tx_way, DEF_SPEED[W.cls, urb_way.astype(int)]))
+    # TxDOT lists small roads at the 60 mph statewide default, which nobody drives. Hold untagged ones to
+    # something real: 45 for county roads, 30 anywhere streets are packed close enough to be a subdivision
+    street = np.add.reduceat(near_streets, first) / np.diff(eoff) > 3.0
+    small_cap = np.where(W.cls >= 7, 15, np.where((W.cls == 6) & street, 30, np.where((W.cls == 5) & street, 35, 45)))
+    way_spd = np.where((W.cls >= 5) & (W.cls < FERRY) & (W.spd == 0), np.minimum(way_spd, small_cap), way_spd)
     link = (W.flg & F_LINK) > 0
     way_spd = np.where(link & (W.spd == 0), np.minimum(way_spd, 40), way_spd)
     unp = (W.flg & F_UNPAVED) > 0
@@ -629,7 +637,7 @@ def main():
     flg = np.where((tx_srf > 0) & (tx_srf < 12), flg & ~F_SURFUNK, flg)
     flg = np.where((cls <= 4), flg & ~F_SURFUNK, flg)          # state and FM roads are paved
     flg[aadt > 0] |= F_COUNT
-    flg[(W.spd[ew] > 0) | (tx_way[ew] >= 15)] |= F_POSTED
+    flg[(W.spd[ew] > 0) | ((tx_way[ew] >= 15) & (cls <= 4))] |= F_POSTED
     aadt = np.where(aadt > 0, aadt, DEF_AADT[cls, urb])
 
     log("loading terrain")
