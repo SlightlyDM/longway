@@ -10,4 +10,4 @@ jobs:
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v6
-      - run: node --max-old-space-size=9000 test/best.js
+      - run: pip install -q playwright pillow && python -u test/best_pic.py
