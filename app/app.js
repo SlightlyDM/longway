@@ -12,7 +12,6 @@ let man, map, meM, toM, fromM, wk, reqId = 0, places = null, watch = null;
 const wait = new Map();
 
 /* ------------------------------------------------------------- files */
-const dataCache = () => ('caches' in self && !demo ? caches.open('lw-data').catch(() => null) : Promise.resolve(null));
 async function gunzip(u8) {
   if (u8[0] !== 0x1f || u8[1] !== 0x8b) return u8;
   return new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
@@ -23,20 +22,63 @@ async function file(path) {
   const r = await fetch(path); if (r.status === 404) return null; if (!r.ok) throw new Error('offline');
   return gunzip(new Uint8Array(await r.arrayBuffer()));
 }
+/* ----------------------------------------------------------- staying current
+   Two things can change on the server: the app, and the road data.
+   The app swaps itself in the moment it can do so without interrupting anything.
+   Road data goes into a second store first, and only replaces the old one once it is all there. */
+const VERSION = '__STAMP__', NEWS = 'Long Way now keeps itself up to date.';
+const META = 'lw-meta', dataName = async () => { const r = await (await caches.open(META)).match('active'); return r ? r.text() : 'lw-data'; };
+const dataCache = async () => { if (demo || !('caches' in self)) return null; try { return await caches.open(await dataName()); } catch { return null; } };
+async function useData(name) {                 // make this the live store and drop the others
+  await (await caches.open(META)).put('active', new Response(name));
+  for (const n of await caches.keys()) if (n.startsWith('lw-data') && n !== name) await caches.delete(n);
+}
 async function getManifest() {
   if (demo) return JSON.parse(new TextDecoder().decode(await file('data/manifest.json')));
   const url = 'data/manifest.json', c = await dataCache(), old = c && await c.match(url);
-  const fresh = fetch(url, { cache: 'no-store' }).then(r => r.ok ? r : Promise.reject(new Error('none')));
-  if (!old) { const r = await fresh; if (c) await c.put(url, r.clone()); return r.json(); }
-  const cur = await old.clone().json();
-  fresh.then(async r => {
-    const j = await r.clone().json(); if (j.build === cur.build) return;
-    if (store.get('saved', false)) { S.newData = j; toast('Newer road data is ready in Settings'); return; }
-    if (S.nav || S.route) return;                       // never swap roads mid-trip
-    await caches.delete('lw-data'); await (await caches.open('lw-data')).put(url, r); location.reload();
-  }).catch(() => {});
-  return cur;
+  if (old) return old.json();
+  const r = await fetch(url, { cache: 'no-store' }); if (!r.ok) throw new Error('none'); if (c) await c.put(url, r.clone()); return r.json();
 }
+const busy = () => S.nav || S.busy || S.lost || S.dl;
+function reload() {                            // come back to the same screen
+  try { sessionStorage.setItem('lw.form', JSON.stringify({ mode: S.mode, from: S.from, to: S.to, toward: S.toward })); } catch { /* starts fresh instead */ }
+  location.reload();
+}
+function applyUpdate(now) {
+  if (!S.upd || busy()) return; const idle = !S.route && $('search').hidden && $('settings').hidden;
+  if (now || (idle && (document.hidden || performance.now() < 20000))) return reload();
+  if (!S.told) { S.told = true; toast('An update is ready', 'Restart', () => applyUpdate(true), 9000); }
+}
+function watchApp() {
+  if (demo || !('serviceWorker' in navigator)) return; const had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (had || S.upd === false) { S.upd = true; applyUpdate(); } S.upd = S.upd || false; });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => { S.reg = r; }).catch(() => {});
+  document.addEventListener('visibilitychange', () => { if (document.hidden) applyUpdate(); else checkUpdates(); });
+  setInterval(checkUpdates, 15 * 60000); setTimeout(checkUpdates, 4000);
+}
+async function checkUpdates(asked) {
+  if (demo || (!asked && Date.now() - (S.checked || 0) < 45000)) return; if (!navigator.onLine) { if (asked) toast('No signal. I’ll check again later.'); return; }
+  S.checked = Date.now(); let found = false;
+  try { if (S.reg) { await S.reg.update(); found = !!(S.reg.installing || S.reg.waiting) || !!S.upd; } } catch { /* next time */ }
+  try { const j = await (await fetch('data/manifest.json', { cache: 'no-store' })).json(); if (man && j.build && j.build !== man.build) { found = true; await newRoads(j); } } catch { /* next time */ }
+  if (asked) { if (S.upd) applyUpdate(true); else toast(found ? 'Getting the update' : 'You have the latest version'); }
+}
+async function newRoads(j) {
+  S.newData = j; const name = 'lw-data-' + j.build;
+  if (!store.get('saved', false)) {            // nothing big saved, so just start using the new roads
+    if (busy() || S.route) return; await (await caches.open(name)).put('data/manifest.json', new Response(JSON.stringify(j))); await useData(name); return reload();
+  }
+  if (S.ready === j.build) return finishRoads();
+  if (navigator.connection && navigator.connection.type === 'wifi' && !busy()) return stageRoads();
+  if (!S.toldRoads) { S.toldRoads = true; toast('Newer road data is out. It downloads next time you’re on Wi-Fi.'); }
+}
+async function stageRoads() {
+  const j = S.newData, name = 'lw-data-' + j.build, ctl = S.dl = { p: 0, stop: false, fresh: true }, ui = () => { if (!$('settings').hidden && $('s-off')) offlineUI(); }; ui();
+  let bad = 1; try { await (await caches.open(name)).put('data/manifest.json', new Response(JSON.stringify(j))); bad = await fetchAll(allFiles(j), p => { ctl.p = p; ui(); }, ctl, name, j.build); } catch { /* the old roads stay in use */ }
+  S.dl = null; ui(); if (!bad && !ctl.stop) { S.ready = j.build; await finishRoads(); } applyUpdate();
+}
+async function finishRoads() { if (!S.ready || S.nav || S.busy || S.route) return; await useData('lw-data-' + S.ready); reload(); }
+const settle = () => { if (S.ready) finishRoads(); else applyUpdate(!S.route); };     // a trip just ended or was cleared
 
 /* ------------------------------------------------------------ worker */
 function ask(type, data) { const id = ++reqId; return new Promise((ok, no) => { wait.set(id, { ok, no }); wk.postMessage({ type, id, ...data }); }); }
@@ -212,7 +254,7 @@ function end() {
   clearInterval(S.simT); clearInterval(S.trafficT); S.nav = null; S.sim = null; S.trip = null; document.body.classList.remove('drive', 'free'); $('bend').hidden = true; store.del('trip');
   if (lock) { lock.release().catch(() => {}); lock = null; } if ('speechSynthesis' in self) speechSynthesis.cancel();
   map.easeTo({ pitch: 0, bearing: 0, duration: 400, padding: { top: 0, bottom: 0, left: 0, right: 0 } });
-  if (S.route) { drawRoute(S.route); fit(S.route); showResult(); } else drawRoute(null); buttons();
+  if (S.route) { drawRoute(S.route); fit(S.route); showResult(); } else drawRoute(null); buttons(); if (!demo) { checkUpdates(); applyUpdate(); }
 }
 function navFix(f) {
   const u = S.nav.update(f); S.u = u; const st = u.step;
@@ -282,8 +324,8 @@ function frame(ts) {
 }
 async function thumb(v) {
   if (!S.nav) return; const b = $(v > 0 ? 't-up' : 't-dn'); b.classList.add('hit'); setTimeout(() => b.classList.remove('hit'), 500); if (navigator.vibrate) navigator.vibrate(30);
-  const { r } = await ask('rate', { v, seg: S.nav.segAt(S.nav.pos) }); S.ratings.push(r); store.set('ratings', S.ratings); pushPrefs();
-  toast(`${r.name}: ${v > 0 ? 'more like this' : 'less like this'}`, 'Undo', () => { S.ratings = S.ratings.filter(q => q !== r); store.set('ratings', S.ratings); pushPrefs(); });
+  const { r } = await ask('rate', { v, seg: S.nav.segAt(S.nav.pos) }); const old = S.ratings; S.ratings = old.filter(q => q.keys.filter(k => r.keys.includes(k)).length <= Math.min(q.keys.length, r.keys.length) / 2).concat(r); store.set('ratings', S.ratings); pushPrefs();      // a second opinion on the same stretch replaces the first
+  toast(`${r.name}: ${v > 0 ? 'more like this' : 'less like this'}`, 'Undo', () => { S.ratings = old; store.set('ratings', old); pushPrefs(); });
 }
 
 /* ------------------------------------------------------------ search */
@@ -371,7 +413,7 @@ function labels() {
 }
 function form() {
   $('m-go').onclick = () => { S.mode = 'go'; stale(); labels(); ends(); }; $('m-loop').onclick = () => { S.mode = 'loop'; stale(); labels(); ends(); };
-  $('clear').onclick = () => { S.to = S.from = null; stale(); labels(); ends(); };
+  $('clear').onclick = () => { S.to = S.from = null; stale(); labels(); ends(); if (!demo) settle(); };
   $('open-to').onclick = () => S.mode === 'loop' ? openSearch('from') : openSearch('to'); $('open-from').onclick = () => openSearch('from');
   $('extra').oninput = e => { S[S.mode === 'loop' ? 'loop' : 'extra'] = +e.target.value; labels(); };
   $('extra').onchange = () => { store.set('extra', S.extra); store.set('loop', S.loop); if (S.route) { if (S.busy) S.replan = true; else { $('plan').hidden = false; $('another').hidden = $('start').hidden = true; plan(); } } };
@@ -400,33 +442,33 @@ function openSet() {
   <h2>Driving</h2>${sw('voice', 'Spoken directions', '', s.voice)}${sw('bends', 'Sharp-curve signs', 'Judged from the map, so they can miss one', s.bends)}<div class="row"><span>Map colors</span><div class="pick" id="s-look">${['auto', 'day', 'night'].map(x => `<button data-v="${x}" class="${s.look === x ? 'on' : ''}">${x[0].toUpperCase() + x.slice(1)}</button>`).join('')}</div></div>
   ${demo ? '' : `<h2>Without a signal</h2><p id="s-off"></p><div class="meter" id="s-meter" hidden><i></i></div><button class="plain" id="s-dl"></button>
   <h2>Live traffic</h2><p>Paste a TomTom developer key to route around jams and closures. Without one, trips use average traffic counts and typical rush hours.</p><input type="text" id="s-key" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="TomTom key" value="${esc(s.key)}">`}
-  <h2>About the data</h2><p>${esc(man.region)}: ${Math.round(man.roadKm / 1.609).toLocaleString()} miles of road, processed ${man.build.slice(4, 6)}/${man.build.slice(6, 8)}/${man.build.slice(0, 4)}. Roads © OpenStreetMap contributors.${man.counts ? ' Traffic counts from TxDOT.' : ''}${man.terrain ? ' Terrain from AWS Terrain Tiles.' : ''} Address search by Photon and Nominatim.</p>`;
+  <h2>About the data</h2><p>${esc(man.region)}: ${Math.round(man.roadKm / 1.609).toLocaleString()} miles of road, processed ${man.build.slice(4, 6)}/${man.build.slice(6, 8)}/${man.build.slice(0, 4)}. Roads © OpenStreetMap contributors.${man.counts ? ' Traffic counts from TxDOT.' : ''}${man.terrain ? ' Terrain from AWS Terrain Tiles.' : ''} Address search by Photon and Nominatim.</p>${demo ? '' : `<h2>App version</h2><p>${esc(VERSION)}. Updates install on their own, never in the middle of a trip.</p><button class="plain" id="s-up">Check for updates</button>`}`;
   const B = $('set-body'); B.querySelectorAll('[data-k]').forEach(i => { i.onchange = () => { const k = i.dataset.k; if (k in a) { a[k] = i.checked; changed = true; } else s[k] = i.checked; store.set('set', s); }; });
   B.querySelectorAll('[data-w]').forEach(i => { i.onchange = () => { w[i.dataset.w] = +i.value; changed = true; store.set('set', s); }; });
   B.querySelectorAll('#s-look button').forEach(b => { b.onclick = () => { s.look = b.dataset.v; store.set('set', s); B.querySelectorAll('#s-look button').forEach(x => x.classList.toggle('on', x === b)); look(); }; });
   if ($('s-forget')) $('s-forget').onclick = () => { S.ratings = []; store.set('ratings', []); S.learned = null; pushPrefs(); changed = true; openSet(); };
-  if (!demo) { $('s-key').onchange = e => { s.key = e.target.value.trim(); store.set('set', s); }; offlineUI(); } $('settings').hidden = false;
+  if (!demo) { $('s-up').onclick = () => checkUpdates(true); $('s-key').onchange = e => { s.key = e.target.value.trim(); store.set('set', s); }; offlineUI(); } $('settings').hidden = false;
 }
 function closeSet() { pushPrefs(); if (changed && S.route) { if (S.busy) S.replan = true; else plan(); } }
 
 /* ------------------------------------------------------ saving for offline */
 const allFiles = m => { const o = ['data/places.json']; for (const k in m.g1) o.push(`data/g1/${k}.bin`); for (const k in m.g2) o.push(`data/g2/${k}.bin`); for (const z in m.map) for (const x in m.map[z]) for (const y of m.map[z][x]) o.push(`data/map/${z}/${x}/${y}.pbf`); return o; };
-async function fetchAll(list, onp, ctl) {
-  const c = await dataCache(); if (!c) throw new Error('nocache'); const have = new Set((await c.keys()).map(r => new URL(r.url).pathname)), base = new URL('./', location.href).pathname, q = list.filter(f => !have.has(base + f)), n = list.length; let done = n - q.length, bad = 0; onp(done / n);
-  await Promise.all(Array.from({ length: 14 }, async () => { while (q.length && !ctl.stop) { const f = q.pop(); try { const r = await fetch(f, { cache: 'no-cache' }); if (r.ok) await c.put(f, r); else if (r.status !== 404) bad++; } catch { bad++; if (bad > 40) ctl.stop = true; } done++; if (done % 20 === 0) onp(done / n); } }));
+async function fetchAll(list, onp, ctl, name, v = man.build) {
+  const c = name ? await caches.open(name) : await dataCache(); if (!c) throw new Error('nocache'); const have = new Set((await c.keys()).map(r => new URL(r.url).pathname)), base = new URL('./', location.href).pathname, q = list.filter(f => !have.has(base + f)), n = list.length; let done = n - q.length, bad = 0; onp(done / n);
+  await Promise.all(Array.from({ length: 14 }, async () => { while (q.length && !ctl.stop) { const f = q.pop(); try { const r = await fetch(f + '?v=' + v, { cache: 'no-cache' }); if (r.ok) await c.put(f, r); else if (r.status !== 404) bad++; } catch { bad++; if (bad > 40) ctl.stop = true; } done++; if (done % 20 === 0) onp(done / n); } }));
   onp(done / n); return bad;
 }
 function offlineUI() {
   const t = $('s-off'), b = $('s-dl'), M = $('s-meter'), size = man.bytes.graph + man.bytes.map, dl = S.dl;
-  if (dl) { M.hidden = false; M.firstChild.style.width = dl.p * 100 + '%'; t.textContent = `Saving ${man.region}: ${Math.round(dl.p * 100)}%. Keep the app open.`; b.textContent = 'Pause'; b.onclick = () => { dl.stop = true; }; return; }
+  if (dl) { M.hidden = false; M.firstChild.style.width = dl.p * 100 + '%'; t.textContent = `${dl.fresh ? 'Getting newer roads' : 'Saving ' + man.region}: ${Math.round(dl.p * 100)}%. Keep the app open.`; b.textContent = 'Pause'; b.onclick = () => { dl.stop = true; }; return; }
   M.hidden = true;
-  if (S.newData) { t.textContent = `Newer road data is ready (${mb(S.newData.bytes.graph + S.newData.bytes.map)}). Get it on Wi-Fi.`; b.textContent = 'Update saved roads'; b.onclick = async () => { await caches.delete('lw-data'); await (await caches.open('lw-data')).put('data/manifest.json', new Response(JSON.stringify(S.newData))); man = S.newData; S.newData = null; download(); }; return; }
+  if (S.newData && store.get('saved', false)) { t.textContent = `Newer road data is out (${mb(S.newData.bytes.graph + S.newData.bytes.map)}). It downloads by itself on Wi-Fi, or you can get it now.`; b.textContent = 'Update saved roads'; b.onclick = stageRoads; return; }
   if (store.get('saved', false)) { t.textContent = `All of ${man.region} is saved on this phone. Maps, planning and rerouting work with no signal.`; b.textContent = 'Check for gaps'; b.onclick = download; return; }
   t.textContent = `Starting a trip saves the area around it. To plan anywhere with no signal, save the whole state (${mb(size)}).`; b.textContent = `Save all of ${man.region}`; b.onclick = download;
 }
 async function download() {
   const ctl = S.dl = { p: 0, stop: false }, ui = () => { if (!$('settings').hidden && $('s-off')) offlineUI(); }; ui(); awake(); if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
-  try { const bad = await fetchAll(allFiles(man), p => { ctl.p = p; ui(); }, ctl); S.dl = null; if (ctl.stop) toast('Paused. It picks up where it left off.'); else if (bad) toast(`${bad} pieces didn’t download. Tap again to fill them in.`); else { store.set('saved', true); toast(`All of ${man.region} is saved`); } } catch { S.dl = null; toast('This browser won’t let the app save files'); } ui();
+  try { const bad = await fetchAll(allFiles(man), p => { ctl.p = p; ui(); }, ctl); S.dl = null; if (ctl.stop) toast('Paused. It picks up where it left off.'); else if (bad) toast(`${bad} pieces didn’t download. Tap again to fill them in.`); else { store.set('saved', true); toast(`All of ${man.region} is saved`); } } catch { S.dl = null; toast('This browser won’t let the app save files'); } ui(); settle();
 }
 async function saveAround(r) {                 // the map and side streets within a couple of miles of the trip
   if (!navigator.onLine || store.get('saved', false)) return; const want = new Set(['data/places.json']), T = (lon, lat, z) => { const n = 2 ** z, s = Math.sin(lat * Math.PI / 180); return [Math.floor((lon + 180) / 360 * n), Math.floor((.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n)]; };
@@ -437,9 +479,12 @@ async function saveAround(r) {                 // the map and side streets withi
 
 /* ------------------------------------------------------------- start up */
 async function boot() {
+  watchApp();
+  try { const k = JSON.parse(sessionStorage.getItem('lw.form')); sessionStorage.removeItem('lw.form'); if (k) Object.assign(S, k); } catch { /* nothing kept */ }
   form(); labels();
   try { man = await getManifest(); } catch { $('go-row').innerHTML = '<p class="note warn">The road data hasn’t been built yet, or there’s no signal. Once the build on GitHub finishes, reload this page.</p>'; sheetSize(); return; }
-  initMap(); await startWorker(); buttons();
+  initMap(); await startWorker(); buttons(); ends();
+  const was = store.get('ver', ''); if (!demo && was !== VERSION) { if (was || store.get('view', null)) toast('Updated. ' + NEWS, '', null, 7000); store.set('ver', VERSION); }
   if (demo) { demo.setup(S, { labels, ends, plan, place }); return; }
   const p = navigator.permissions && await navigator.permissions.query({ name: 'geolocation' }).catch(() => null);
   if (!p || p.state === 'granted') locate(true).then(m => { if (m && !S.route && !S.nav && !store.get('view', null)) map.jumpTo({ center: [m.lon, m.lat], zoom: 11 }); });
@@ -449,7 +494,6 @@ async function boot() {
     $('r-no').onclick = () => { store.del('trip'); el.hidden = true; sheetSize(); };
     $('r-yes').onclick = async () => { el.hidden = true; try { const { route: r } = await ask('restore', { save: t.save }); Object.assign(r, { name: t.name, loop: t.loop, to: t.to, from: t.from, budget: t.budget }); S.route = r; start(false, r); const m = await locate(); if (m && S.nav) { const q = S.nav.match(m.lat, m.lon, 0, r.meters, m.heading); if (q && q.d < 80) S.nav.pos = q.at; } } catch { toast('Couldn’t bring that trip back. Plan it again.'); store.del('trip'); } };
   }
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 self.LWapp = S; boot();
 })();

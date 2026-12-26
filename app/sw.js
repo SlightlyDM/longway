@@ -1,5 +1,6 @@
 /* Long Way: keeps the app and any roads you've used available with no signal */
-const APP = 'lw-app-__VERSION__', DATA = 'lw-data';
+const APP = 'lw-app-__VERSION__';
+const roads = async () => { const r = await (await caches.open('lw-meta')).match('active'); return caches.open(r ? await r.text() : 'lw-data'); };
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'nav.js', 'style.js', 'router.js', 'worker.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
   'vendor/maplibre-gl.js', 'vendor/maplibre-gl.css', 'vendor/overpass-latin-400-normal.woff2', 'vendor/overpass-latin-600-normal.woff2', 'vendor/overpass-latin-800-normal.woff2',
   'fonts/Noto Sans Medium/0-255.pbf', 'fonts/Noto Sans Medium/256-511.pbf', 'fonts/Noto Sans Medium/8192-8447.pbf'];
@@ -9,7 +10,8 @@ self.addEventListener('fetch', e => {
   const u = new URL(e.request.url); if (e.request.method !== 'GET' || u.origin !== location.origin) return;
   if (u.pathname.endsWith('/data/manifest.json')) return;                       // the app manages this one itself
   if (u.pathname.includes('/data/')) {
-    e.respondWith(caches.open(DATA).then(async c => { const hit = await c.match(e.request); if (hit) return hit; const r = await fetch(e.request); if (r.ok) c.put(e.request, r.clone()); return r; }));
+    if (u.search) return;                                                       // a download for saving: straight to the network
+    e.respondWith(roads().then(async c => { const hit = await c.match(e.request); if (hit) return hit; const r = await fetch(e.request); if (r.ok) c.put(e.request, r.clone()); return r; }));
     return;
   }
   e.respondWith(caches.open(APP).then(async c => (await c.match(e.request, { ignoreSearch: true })) || fetch(e.request)));

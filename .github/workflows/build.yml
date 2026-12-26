@@ -74,6 +74,8 @@ jobs:
         run: |
           cp -r app/. site/
           sed -i "s/__VERSION__/${GITHUB_SHA::10}/" site/sw.js
+          STAMP=$(TZ=America/Chicago git log -1 --format=%cd --date=format-local:'%b %-d, %-I:%M %p')
+          sed -i "s/__STAMP__/$STAMP/" site/app.js
           size=$(du -sm site | cut -f1); echo "site is $size MB"
           if [ "$size" -gt 980 ]; then echo "::error::Too big for GitHub Pages (1 GB limit)"; exit 1; fi
 
