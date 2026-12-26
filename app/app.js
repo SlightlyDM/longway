@@ -26,7 +26,7 @@ async function file(path) {
    Two things can change on the server: the app, and the road data.
    The app swaps itself in the moment it can do so without interrupting anything.
    Road data goes into a second store first, and only replaces the old one once it is all there. */
-const VERSION = '__STAMP__', NEWS = 'Long Way now keeps itself up to date.';
+const VERSION = '__STAMP__', NEWS = 'New: Car sends your route to Android Auto through OsmAnd.';
 const META = 'lw-meta', dataName = async () => { const r = await (await caches.open(META)).match('active'); return r ? r.text() : 'lw-data'; };
 const dataCache = async () => { if (demo || !('caches' in self)) return null; try { return await caches.open(await dataName()); } catch { return null; } };
 async function useData(name) {                 // make this the live store and drop the others
@@ -45,7 +45,7 @@ function reload() {                            // come back to the same screen
   location.reload();
 }
 function applyUpdate(now) {
-  if (!S.upd || busy()) return; const idle = !S.route && $('search').hidden && $('settings').hidden;
+  if (!S.upd || busy()) return; const idle = !S.route && $('search').hidden && $('settings').hidden && $('car').hidden;
   if (now || (idle && (document.hidden || performance.now() < 20000))) return reload();
   if (!S.told) { S.told = true; toast('An update is ready', 'Restart', () => applyUpdate(true), 9000); }
 }
@@ -191,10 +191,11 @@ function ends() {
 }
 function buttons() {
   const row = $('go-row'), r = S.route; document.body.classList.toggle('planned', !!r);
-  row.innerHTML = r ? '<button class="plain" id="another">Another</button><button class="primary" id="start">Start</button>' : `<button id="plan" class="primary">${S.mode === 'loop' ? 'Find a loop' : 'Find my route'}</button>`;
-  if (r) { row.insertAdjacentHTML('beforeend', '<button id="plan" class="primary" hidden></button>'); $('another').onclick = () => { $('plan').hidden = false; $('another').hidden = $('start').hidden = true; plan(true); }; $('start').onclick = () => start(!!demo); }
+  row.innerHTML = r ? `<button class="plain" id="another">Another</button>${demo ? '' : '<button class="plain" id="tocar" aria-label="Send to car"><svg viewBox="0 0 24 24"><path d="M5 11l1.600-4.600A2 2 0 0 1 8.500 5h7a2 2 0 0 1 1.900 1.400L19 11M4 11h16v6H4zM6 17v2M18 17v2M7.500 14h.01M16.500 14h.01"/></svg><span>Car</span></button>'}<button class="primary" id="start">Start</button>` : `<button id="plan" class="primary">${S.mode === 'loop' ? 'Find a loop' : 'Find my route'}</button>`;
+  if (r) { row.insertAdjacentHTML('beforeend', '<button id="plan" class="primary" hidden></button>'); $('another').onclick = () => { $('plan').hidden = false; hideGo(); plan(true); }; $('start').onclick = () => start(!!demo); if ($('tocar')) $('tocar').onclick = () => store.get('carSet', false) ? sendToCar() : carPage(); }
   $('plan').onclick = () => plan(); sheetSize();
 }
+const hideGo = () => { for (const k of ['another', 'tocar', 'start']) if ($(k)) $(k).hidden = true; };
 function stale() { S.route = null; $('result').hidden = true; if (map) drawRoute(null); buttons(); }
 function showResult() {
   const r = S.route, el = $('result'), mi = m => (m / 1609.344), fun = mi(r.funMeters), tot = mi(r.meters), add = r.directSeconds ? r.seconds - r.directSeconds : 0;
@@ -416,7 +417,7 @@ function form() {
   $('clear').onclick = () => { S.to = S.from = null; stale(); labels(); ends(); if (!demo) settle(); };
   $('open-to').onclick = () => S.mode === 'loop' ? openSearch('from') : openSearch('to'); $('open-from').onclick = () => openSearch('from');
   $('extra').oninput = e => { S[S.mode === 'loop' ? 'loop' : 'extra'] = +e.target.value; labels(); };
-  $('extra').onchange = () => { store.set('extra', S.extra); store.set('loop', S.loop); if (S.route) { if (S.busy) S.replan = true; else { $('plan').hidden = false; $('another').hidden = $('start').hidden = true; plan(); } } };
+  $('extra').onchange = () => { store.set('extra', S.extra); store.set('loop', S.loop); if (S.route) { if (S.busy) S.replan = true; else { $('plan').hidden = false; hideGo(); plan(); } } };
   $('toward').querySelectorAll('button').forEach(b => { b.onclick = () => { S.toward = b.dataset.d; stale(); labels(); }; });
   $('q').oninput = e => { clearTimeout(timer); timer = setTimeout(() => hits(e.target.value), 220); };
   $('q').onkeydown = e => { const v = e.target.value.trim(); if (e.key === 'Enter' && v.length > 2 && !demo && navigator.onLine) { clearTimeout(timer); seq++; e.target.blur(); lookup(v); } };
@@ -429,6 +430,21 @@ function form() {
 }
 let toastT = 0;
 function toast(t, btn, fn, ms = 5000) { const el = $('toast'); el.innerHTML = `<span>${esc(t)}</span>${btn ? `<button>${esc(btn)}</button>` : ''}`; el.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { el.hidden = true; }, ms); if (btn) el.querySelector('button').onclick = () => { el.hidden = true; fn(); }; }
+
+/* ------------------------------------------------------- Android Auto, by way of OsmAnd */
+function sendToCar() {
+  const r = S.route; if (!r) return; const t = new Date(), title = r.loop ? 'Long Way loop' : 'Long Way to ' + r.name, two = n => String(n).padStart(2, '0');
+  const file = `${title.normalize('NFD').replace(/[^A-Za-z0-9 -]/g, '').slice(0, 46).trim()} ${two(t.getHours())}${two(t.getMinutes())}.gpx`, a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([LW.gpx(r, title)], { type: 'application/gpx+xml' })); a.download = file; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  store.set('carSet', true); $('car').hidden = true; toast('Open the download in OsmAnd, then Follow track', 'Help', carPage, 12000);
+}
+function carPage() {
+  $('car-body').innerHTML = `<p>OsmAnd is a free map app that works with Android Auto. Long Way hands it your exact route, with the turns and road names.</p>
+  <h2>Set up once</h2><ol><li>Install <a href="https://play.google.com/store/apps/details?id=net.osmand" target="_blank" rel="noopener">OsmAnd from the Play Store</a>. Copies from anywhere else don’t show up in the car.</li><li>Open it, allow location, and download its Texas map. Do that on Wi-Fi, since it’s a big file.</li></ol>
+  <h2>Each trip, while parked</h2><ol><li>Tap the button below. Chrome downloads a small route file.</li><li>Open that download and pick OsmAnd.</li><li>In OsmAnd, tap <b>Follow track</b>, then <b>Start</b>.</li><li>Plug in or connect to the car and choose OsmAnd on its screen.</li></ol>
+  <button class="primary" id="car-go">${S.route ? 'Send this route' : 'Plan a route first'}</button><p style="margin-top:14px">Once it’s in OsmAnd, that app does the talking and rerouting. Your fun settings, thumbs and live traffic stay here.</p>`;
+  $('car').hidden = false; $('car-go').onclick = () => S.route ? sendToCar() : ($('car').hidden = true);
+}
 
 /* ---------------------------------------------------------- settings */
 let changed = false;

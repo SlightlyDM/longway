@@ -673,11 +673,11 @@ class Planner {
       }
       const side = a < 0 ? 'left' : 'right';
       if ((F2 & F.LINK) && !(f1 & F.LINK)) {
-        if (x < 60 || g.cls[e1] <= 1) { const nm = this.label(e2).name; out.push({ at, i: idx, type: 'ramp-' + side, angle: a, road: nm || r, text: `Take the ramp on the ${side}${nm ? ' ' + nm : ''}` }); continue; }
+        if (x < 60 || g.cls[e1] <= 1) { const nm = this.label(e2).name; out.push({ at, i: idx, type: 'ramp-' + side, angle: a, road: nm || r, text: `Take the ramp on the ${side}${nm ? (/^toward /.test(nm) ? ' ' : ' onto ') + nm : ''}` }); continue; }
       } else if (!(F2 & F.LINK) && (f1 & F.LINK) && x < 40) {
         out.push({ at, i: idx, type: 'merge', angle: a, road: r, text: `Merge${on}` }); continue;
       } else if ((F2 & F.LINK) && (f1 & F.LINK)) {
-        if (rival) { const nm = this.label(e2).name; out.push({ at, i: idx, type: 'keep-' + side, angle: a, road: nm, text: `Keep ${rivalSide(this, n, d1, d2)}${nm ? ' ' + nm : ''}` }); }
+        if (rival) { const nm = this.label(e2).name; out.push({ at, i: idx, type: 'keep-' + side, angle: a, road: nm, text: `Keep ${rivalSide(this, n, d1, d2)}${nm ? (/^toward /.test(nm) ? ' ' : ' onto ') + nm : ''}` }); }
         continue;
       }
       if (x < 28) {

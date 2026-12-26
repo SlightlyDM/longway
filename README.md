@@ -29,6 +29,11 @@ minutes, and the roads refresh by themselves once a month.
 
 The formula is `fun_score` in `build/build_data.py` and `LW.fun` in `app/router.js`. Keep the two the same.
 
+## In the car
+
+Android Auto only shows navigation apps installed through the Play Store, so the **Car** button writes the trip as a
+route file for [OsmAnd](https://osmand.net), which is free and works there. `app/gpx.js` has the format.
+
 ## What's in here
 
 - `app/` the phone app. `router.js` plans trips, `nav.js` does turn-by-turn, `app.js` is the screen.

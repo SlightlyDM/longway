@@ -1,0 +1,11 @@
+// reads our route files the way OsmAnd does (RouteProvider.parseOsmAndGPXRoute) and checks every turn lands where it should
+const {LW,load,places}=require('./lib');require('../app/gpx.js');const fs=require('fs');let bad=0;const ok=(c,m)=>{if(!c){bad++;console.log('FAIL',m)}};
+const CODES=/^(C|TL|TR|TSLL|TSLR|TSHL|TSHR|KL|KR|TU|RNDB\d+)$/;let trips=0,turns=0;
+for(const dir of process.argv.slice(2)){const {g}=load(dir),pl=places(dir),P=new LW.Planner(g,{});let s=11;const rnd=()=>(s=s*16807%2147483647)/2147483647;
+ for(let k=0;k<20;k++){const a=pl[Math.floor(rnd()*pl.length)],b=pl[Math.floor(rnd()*pl.length)],A=P.snap(a[3],a[2]),B=P.snap(b[3],b[2]);if(!A||!B||LW.hav(A.lat,A.lon,B.lat,B.lon)<1500)continue;const r=P.plan(A,k%5?B:null,k%5?1500:3600);if(!r)continue;
+  const R=P.finish(r,A,k%5?B:A),x=LW.gpx(R,'Tom & "Jerry" <loop>');trips++;if(k<2)fs.writeFileSync('/tmp/sample'+k+'.gpx',x);
+  ok(/creator="OsmAndRouter"/.test(x),'creator');const pts=[...x.matchAll(/<trkpt lat="([-\d.]+)" lon="([-\d.]+)"/g)].map(m=>[+m[1],+m[2]]);const end=new Array(pts.length).fill(0);for(let i=pts.length-2;i>=0;i--)end[i]=end[i+1]+LW.hav(...pts[i],...pts[i+1]);
+  const rt=[...x.matchAll(/<rtept lat="([-\d.]+)" lon="([-\d.]+)"><desc>(.*?)<\/desc><extensions>(.*?)<\/extensions><\/rtept>/g)].map(m=>({p:[+m[1],+m[2]],d:m[3],e:Object.fromEntries([...m[4].matchAll(/<([\w-]+)>(.*?)<\/\1>/g)].map(q=>[q[1],q[2]]))}));
+  const want=R.steps.filter(q=>q.type!=='arrive');ok(rt.length===want.length,'turn count');let last=-1,time=0;rt.forEach((q,i)=>{turns++;const o=+q.e.offset;ok(Number.isInteger(o)&&o<pts.length&&o>=last,'offset order');last=o;ok(LW.hav(...pts[o],...q.p)<1,'turn not on its track point');ok(CODES.test(q.e.turn),'code '+q.e.turn);ok(/^\d+$/.test(q.e.time),'time');time+=+q.e.time;ok(Math.abs((end[0]-end[o])-want[i].at)<R.meters*.004+15,`turn ${i} at ${(end[0]-end[o])|0} m, expected ${want[i].at|0}`);if(/left/.test(want[i].type))ok(/^(TL|TSLL|TSHL|KL)$/.test(q.e.turn),'left lost')});
+  ok(Math.abs(time-R.seconds)<rt.length+5,'time adds up '+time+' vs '+R.seconds);ok(Math.abs(end[0]-R.meters)<R.meters*.004+10,'length')}}
+console.log(`${trips} trips, ${turns} turns`,bad?bad+' problems':'all good');process.exit(bad?1:0);
