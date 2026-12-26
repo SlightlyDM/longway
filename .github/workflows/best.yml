@@ -1,0 +1,13 @@
+name: Best three hours
+on:
+  push:
+    branches: [best-drive]
+permissions:
+  contents: read
+jobs:
+  best:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v6
+      - run: node --max-old-space-size=9000 test/best.js
