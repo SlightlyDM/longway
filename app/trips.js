@@ -53,7 +53,9 @@ LW.Trips = function (C) {
     const doc = new DOMParser().parseFromString(await f.text(), 'text/xml'), p = [...doc.getElementsByTagNameNS('*', 'trkpt')], pts = p.length > 1 ? p : [...doc.getElementsByTagNameNS('*', 'rtept')];
     if (pts.length < 2) return toast('That file has no track in it');
     const time = q => { const t = q.getElementsByTagNameNS('*', 'time')[0]; return t ? Date.parse(t.textContent) : NaN; }, t0 = time(pts[0]), timed = Number.isFinite(t0) && time(pts[pts.length - 1]) > t0; const r = { id: Date.now(), kind: 'file', start: timed ? t0 : Date.now(), x: [], y: [], t: [], v: [], m: 0 };
-    for (const q of pts) { const la = +q.getAttribute('lat'), lo = +q.getAttribute('lon'), n = r.x.length; if (!Number.isFinite(la) || !Number.isFinite(lo)) continue; if (n) r.m += LW.hav(r.y[n - 1] / 1e6, r.x[n - 1] / 1e6, la, lo); r.x.push(Math.round(lo * 1e6)); r.y.push(Math.round(la * 1e6)); if (timed) { r.t.push(Math.max(0, Math.round((time(q) - t0) / 100))); r.v.push(0); } }
+    for (const q of pts) { const la = +q.getAttribute('lat'), lo = +q.getAttribute('lon'), n = r.x.length; if (!Number.isFinite(la) || !Number.isFinite(lo)) continue; const T1 = timed ? Math.max(0, Math.round((time(q) - t0) / 100)) : 0, x0 = r.x[n - 1], y0 = r.y[n - 1], T0 = r.t[n - 1], d = n ? LW.hav(y0 / 1e6, x0 / 1e6, la, lo) : 0; r.m += d;
+      // route files only have a point where the road bends, so fill in the straights
+      const k = n && d > 40 && d < 40000 ? Math.ceil(d / 25) : 1; for (let i = 1; i <= k; i++) { const f = i / k; r.x.push(Math.round(n ? x0 + (lo * 1e6 - x0) * f : lo * 1e6)); r.y.push(Math.round(n ? y0 + (la * 1e6 - y0) * f : la * 1e6)); if (timed) { r.t.push(Math.round(n ? T0 + (T1 - T0) * f : T1)); r.v.push(0); } } }
     const nm = doc.querySelector('metadata > name, trk > name'); r.name = (nm && nm.textContent.trim()) || f.name.replace(/\.gpx$/i, ''); const m = meta(r, true); try { await put(m, pack(r)); } catch { return toast('This browser won’t let the app save trips'); } open(m.id, 'list');
   }
 
