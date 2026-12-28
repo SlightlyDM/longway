@@ -60,7 +60,8 @@ const TYPICAL = { C: .35, H: .3, Q: .6, S: .4 }, DIAL = { C: 'curves', H: 'hills
 function learned() {
   const w = {}, up = ratings.filter(r => r.v > 0), dn = ratings.filter(r => r.v < 0), k0 = ratings.length / (ratings.length + 6);
   for (const k in TYPICAL) {
-    const m = (a, d) => a.length ? a.reduce((s, r) => s + r[k], 0) / a.length : d;
+    // a long stretch picked out after the ride says more than one tap on the way past
+    const big = r => Math.max(1, Math.min(4, (r.m || 0) / 2400)), m = (a, d) => a.length ? a.reduce((s, r) => s + r[k] * big(r), 0) / a.reduce((s, r) => s + big(r), 0) : d;
     w[DIAL[k]] = Math.max(.6, Math.min(1.5, 1 + 1.1 * k0 * (m(up, TYPICAL[k]) - m(dn, up.length ? TYPICAL[k] : m(up, TYPICAL[k])))));
   }
   return w;
@@ -181,6 +182,35 @@ async function where(m) {                             // nearest named road to a
   send('where', { id: m.id, name: best && best.D < 1200 ? best.name : '' });
 }
 
+/* ------------------------------------------------------------ looking back on a drive
+   Lays a recorded track (or a planned line) back onto the roads, so each part has a name, a score and a height,
+   and can be rated. Uses its own copy of the roads, so a trip that is planned or under way is left alone. */
+async function recap(m) {
+  const X = m.lon, Y = m.lat, N0 = X.length, at = [0], K = Math.cos(Y[0] * RADw) * 111320, KY = 110574;
+  for (let i = 1; i < N0; i++) if (Math.hypot((X[i] - X[at[at.length - 1]]) * K, (Y[i] - Y[at[at.length - 1]]) * KY) >= 18 || i === N0 - 1) at.push(i);
+  const n = at.length, D = new Float64Array(n), x = at.map(i => X[i]), y = at.map(i => Y[i]); for (let i = 1; i < n; i++) D[i] = D[i - 1] + LW.hav(y[i - 1], x[i - 1], y[i], x[i]);
+  // roads around the track
+  const want = new Set(), tile = (z, lo, la) => { const q = 2 ** z, s = Math.sin(la * RADw); return Math.floor((lo + 180) / 360 * q) + '/' + Math.floor((.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * q); };
+  for (let i = 0; i < n; i += 3) for (const [dx, dy] of [[0, 0], [.004, 0], [-.004, 0], [0, .004], [0, -.004]]) { const a = tile(10, x[i] + dx, y[i] + dy), b = tile(11, x[i] + dx, y[i] + dy); if (a in man.g1) want.add('g1/' + a); if (b in man.g2) want.add('g2/' + b); }
+  // a road is filed under the square it starts in, so one that crosses this track may start next door
+  for (const k of [...want]) if (k[1] === '1') { const [a, b] = k.slice(3).split('/').map(Number); for (let i = -1; i < 2; i++) for (let j = -1; j < 2; j++) if (`${a + i}/${b + j}` in man.g1) want.add(`g1/${a + i}/${b + j}`); }
+  let lost = 0, done = 0; const q = [...want].filter(k => !cache.has(k)), total = q.length || 1;
+  await Promise.all(Array.from({ length: 8 }, async () => { while (q.length) { const k = q.pop(); try { const b = await bytes('data/' + k + '.bin'); if (b) cache.set(k, LW.decodeBlock(await gunzip(b))); } catch (e) { lost++; } say(m.id, .6 * ++done / total); } }));
+  const bl = [...want].sort().filter(k => cache.has(k)).map(k => ({ key: k, b: cache.get(k) })); if (!bl.length) throw new Error(lost ? 'offline' : 'nodata');
+  const g = new LW.Graph(bl), hit = LW.trace(g, x, y, D); say(m.id, .9);
+  // score them with today's taste, but without the ratings, so a thumb doesn't move the number it was judging
+  const w = {}, l = learned(), rated = new Map(); for (const k in l) w[k] = (prefs.weights ? prefs.weights[k] : 1) * l[k]; for (const r of ratings) for (const k of r.keys) rated.set(k, r.v);
+  const parts = hit.parts.map(p => {
+    if (p.d < 0) return { ...p, name: '', f: 0, keys: [], v: 0 };
+    const e = p.d >> 1, lb = g.labels[g.lab[e]], key = g.key(e);
+    return { a: p.a, b: p.b, i: p.i, j: p.j, name: lb.ref || lb.name || '', long: lb.ref && lb.name !== lb.ref ? lb.name : '', keys: [key, ...p.via.map(z => g.key(z >> 1))], v: rated.get(key) || 0, mph: g.mph[e], posted: !!(g.flg[e] & LW.FLAG.POSTED), cls: g.cls[e],
+      f: LW.fun(g.C[e] / 50, g.H[e] / 50, g.Q[e] / 50, g.S[e] / 50, g.mph[e], g.cls[e], g.flg[e], g.sig[e] / 10, w), C: g.C[e] / 50, H: g.H[e] / 50, Q: g.Q[e] / 50, S: g.S[e] / 50 };
+  });
+  const xy = new Float64Array(2 * n); for (let i = 0; i < n; i++) { xy[2 * i] = x[i]; xy[2 * i + 1] = y[i]; }
+  const segs = parts.map(p => ({ a: p.i, b: p.j, mph: p.mph || 30 }));
+  send('recap', { id: m.id, r: { xy, D, at: Uint32Array.from(at), Z: hit.Z, parts, curves: LW.bends({ xy, cum: D, segs }, []).length, partial: lost > 0 } });
+}
+
 /* --------------------------------------------------------------- ratings */
 function rate(m) {
   // the stretch just driven: same road, up to about 1.5 miles back
@@ -234,7 +264,7 @@ const delaysToSegments = list => new Map(list);
 
 /* ------------------------------------------------------------ messages */
 let chain = Promise.resolve();
-const jobs = { plan, rejoin, restore, rate: async m => rate(m), traffic, streets, where };
+const jobs = { plan, recap, rejoin, restore, rate: async m => rate(m), traffic, streets, where };
 self.onmessage = ev => {
   const m = ev.data;
   if (m.type === 'init') { base = m.base || ''; bundle = m.bundle || null; man = m.man; send('ready'); return; }

@@ -12,4 +12,4 @@ jobs:
       - uses: actions/checkout@v6
       - run: node --max-old-space-size=9000 test/bench.js
         env:
-          VARIANTS: "[{n1:'old',f:'test/old_router.js'},{n1:'e14',f:'app/router.js',t:{repv:2,ladder:[1,.7,.45],evals:14,same:99,cuts:[]}},{n1:'e60',f:'app/router.js',t:{repv:2,ladder:[1],evals:60,same:3,cuts:[]}},{n1:'cut',f:'app/router.js',t:{repv:2,ladder:[1],evals:60,same:3,cuts:[.35]}},{n1:'cutlad',f:'app/router.js',t:{repv:2,ladder:[1,.6],evals:60,same:3,cuts:[.35]}},{n1:'c100',f:'app/router.js',t:{repv:2,ladder:[1],evals:120,same:4,cuts:[.4,.15]}}]"
+          VARIANTS: "[{n1:'old',f:'test/old_router.js'},{n1:'one',f:'app/router.js',t:{repv:2,steps:[1],loops:[1]}},{n1:'two',f:'app/router.js',t:{repv:2,extend:false}},{n1:'ext',f:'app/router.js',t:{repv:2}},{n1:'ext5',f:'app/router.js',t:{repv:2,openers:5,loops:[.5,.75,1],steps:[.35,.65,1]}}]"

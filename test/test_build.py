@@ -16,7 +16,7 @@ for x in range(tx.min(), tx.max() + 1):
     for y in range(ty.min(), ty.max() + 1):
         h = np.tile(height(x * 256 + np.arange(256) + .5), (256, 1)) + 32768
         im = np.stack([h // 256, h % 256, (h % 1) * 256], -1).astype(np.uint8); d = f'{C}/terrain/{Z}/{x}'; os.makedirs(d, exist_ok=True); Image.fromarray(im).save(f'{d}/{y}.png')
-dem, ox, oy = enrich.terrain(W.x, W.y, Z, C, 'cache', print)
+dem, ox, oy, known = enrich.terrain(W.x, W.y, Z, C, 'cache', print)
 px = (W.x + 180) / 360 * npx; py = (.5 - np.log((1 + s) / (1 - s)) / (4 * math.pi)) * npx
 err = max(abs(bd.bilinear(dem, ox, oy, px[i], py[i]) - height(px[i])) for i in range(0, len(px), 97)); print('terrain error', round(err, 2), 'm'); assert err < 1.5
 # fake TxDOT service: one numbered road gets a count, limit and surface; everything else is left out
