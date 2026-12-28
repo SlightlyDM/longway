@@ -22,6 +22,7 @@
   <button id="open-set" class="round" aria-label="Settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg></button>
 </div>
 <div id="fabs">
+  <button id="fab-trips" class="fab plan-only"><svg viewBox="0 0 24 24"><path d="M12 7v5l3.500 2M4 12a8 8 0 1 0 2.600-5.900M4 4v4h4"/></svg><span>Trips</span></button>
   <button id="fab-fun" class="fab plan-only" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M8 21c0-5 8-5 8-9.5S9 8 9 3"/></svg><span>Fun roads</span></button>
   <button id="fab-loc" class="fab" aria-label="Center on me"><svg viewBox="0 0 24 24"><path d="M12 3 19 20l-7-4-7 4z"/></svg></button>
 </div>
@@ -46,13 +47,17 @@
 
 <!-- driving -->
 <header id="sign" class="drive-only"><div id="sign-main"><div id="sign-arrow"></div><div id="sign-txt"><div id="sign-dist"></div><div id="sign-road"></div></div></div><div id="sign-then" hidden></div></header>
+<div id="ahead" class="drive-only" hidden><i></i><b></b></div>
 <div id="bend" class="drive-only" hidden aria-label="Sharp curve ahead"></div>
+<div id="gauge" class="drive-only">
+  <div id="speed"><b id="spd">0</b><small>mph</small></div>
+  <div id="lim" hidden aria-label="Speed limit"><small>LIMIT</small><b></b></div>
+</div>
 <footer id="dash" class="drive-only">
-  <div id="ribbon"></div>
+  <div id="ribbon"><svg preserveAspectRatio="none"></svg><i></i></div>
   <div id="dash-row">
     <button id="t-dn" class="thumb" aria-label="Less like this road"><svg viewBox="0 0 24 24"><path d="M7 4v10H4V4zM7 14l4 7c1.6 0 2.4-1 2-3l-.6-3H18c1.500 0 2.300-1.200 2-2.500l-1.600-6.500c-.3-1.200-1-2-2.200-2H7"/></svg></button>
     <div id="eta"><b id="eta-time"></b><span id="eta-left"></span></div>
-    <div id="speed"><b id="spd">0</b><span id="lim" hidden></span><small>mph</small></div>
     <button id="t-up" class="thumb" aria-label="More like this road"><svg viewBox="0 0 24 24"><path d="M7 20V10H4v10zM7 10l4-7c1.600 0 2.400 1 2 3l-.6 3H18c1.500 0 2.300 1.200 2 2.500l-1.600 6.500c-.3 1.200-1 2-2.200 2H7"/></svg></button>
   </div>
   <div id="drive-menu">
@@ -70,6 +75,20 @@
   <div class="body" id="set-body"></div>
 </div>
 
+<div id="trips" class="page" hidden>
+  <div class="bar"><button class="back" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><h1>Trips</h1></div>
+  <ul id="trip-list"></ul>
+</div>
+
+<!-- looking back on a drive -->
+<header id="rc-top" class="recap-only"><button id="rc-back" class="round" aria-label="Back to trips"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><div id="rc-name"></div></header>
+<section id="recap" class="recap-only">
+  <div id="rc-stats"></div>
+  <div id="rc-chart"><div class="tabs"><button data-t="ele" class="on">Elevation</button><button data-t="spd">Speed</button><span id="rc-key"></span></div><div id="rc-plot"><svg preserveAspectRatio="none"></svg><div id="rc-out-a" class="out"></div><div id="rc-out-b" class="out"></div><button id="rc-a" class="grip" aria-label="Start of the section"></button><button id="rc-b" class="grip" aria-label="End of the section"></button></div></div>
+  <div id="rc-sel"><button id="rc-prev" aria-label="Previous road"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><div id="rc-road"></div><button id="rc-next" aria-label="Next road"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button></div>
+  <div id="rc-rate"><button data-v="-1"><svg viewBox="0 0 24 24"><path d="M7 4v10H4V4zM7 14l4 7c1.600 0 2.400-1 2-3l-.6-3H18c1.500 0 2.300-1.200 2-2.500l-1.600-6.500c-.3-1.200-1-2-2.200-2H7"/></svg><span>Less like this</span></button><button data-v="1"><svg viewBox="0 0 24 24"><path d="M7 20V10H4v10zM7 10l4-7c1.600 0 2.400 1 2 3l-.6 3H18c1.500 0 2.300 1.200 2 2.500l-1.600 6.500c-.3 1.200-1 2-2.200 2H7"/></svg><span>More like this</span></button></div>
+</section>
+
 <div id="car" class="page" hidden>
   <div class="bar"><button class="back" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><h1>Send to car</h1></div>
   <div class="body" id="car-body"></div>
@@ -82,6 +101,7 @@
 <script src="nav.js"></script>
 <script src="gpx.js"></script>
 <script src="style.js"></script>
+<script src="trips.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

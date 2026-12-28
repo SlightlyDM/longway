@@ -1,7 +1,7 @@
 /* Long Way: keeps the app and any roads you've used available with no signal */
 const APP = 'lw-app-__VERSION__';
 const roads = async () => { const r = await (await caches.open('lw-meta')).match('active'); return caches.open(r ? await r.text() : 'lw-data'); };
-const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'nav.js', 'gpx.js', 'style.js', 'router.js', 'worker.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
+const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'nav.js', 'gpx.js', 'trips.js', 'style.js', 'router.js', 'worker.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
   'vendor/maplibre-gl.js', 'vendor/maplibre-gl.css', 'vendor/overpass-latin-400-normal.woff2', 'vendor/overpass-latin-600-normal.woff2', 'vendor/overpass-latin-800-normal.woff2',
   'fonts/Noto Sans Medium/0-255.pbf', 'fonts/Noto Sans Medium/256-511.pbf', 'fonts/Noto Sans Medium/8192-8447.pbf'];
 self.addEventListener('install', e => e.waitUntil(caches.open(APP).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting())));
