@@ -4,7 +4,8 @@ from playwright.sync_api import sync_playwright
 SITE, NAME = sys.argv[1], sys.argv[2]; A, B, DEST = json.loads(sys.argv[3]); W = int(sys.argv[4]) if len(sys.argv) > 4 else 390; OUT = '/tmp/shots'; os.makedirs(OUT, exist_ok=True)
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
-srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(H, directory=SITE)); threading.Thread(target=srv.serve_forever, daemon=True).start(); U = f'http://127.0.0.1:{srv.server_port}/'
+if SITE.startswith('http'): U = SITE
+else: srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(H, directory=SITE)); threading.Thread(target=srv.serve_forever, daemon=True).start(); U = f'http://127.0.0.1:{srv.server_port}/'
 fails = []
 def ok(c, m): print(('ok   ' if c else 'FAIL ') + m); fails.append(m) if not c else None
 with sync_playwright() as p:
@@ -32,6 +33,7 @@ with sync_playwright() as p:
     except Exception: print('NO RECAP', errs, T('#toast') if g.is_visible('#toast') else '', T('#rc-road')); shot('stuck'); sys.exit(1)
     g.wait_for_timeout(1800); shot('recap')
     r = g.evaluate("(()=>{const R=LWapp.T.recap;return {L:R.L,drive:R.drive,secs:R.secs.map(s=>s.name+' '+(s.b-s.a|0)),route:__r.meters,sec:__f.length,top:R.top,up:R.up,climb:__r.climb,named:R.parts.filter(p=>p.keys.length).reduce((a,p)=>a+p.b-p.a,0)/R.L}})()")
+    box = g.evaluate("(()=>{const R=LWapp.T.recap,n=R.D.length,p=[0,n>>2,n>>1,3*n>>2,n-1].map(i=>document.querySelector('#map canvas')&&LWmap.project([R.xy[2*i],R.xy[2*i+1]]));const h=document.getElementById('recap').getBoundingClientRect().top;return p.every(q=>q.x>0&&q.x<innerWidth&&q.y>60&&q.y<h)})()"); ok(box, 'the whole trip is in view above the panel')
     print('stats:', T('#rc-stats')); print('picked:', T('#rc-road')); print('sections:', r['secs'][:14]); ok(abs(r['L'] / r['route'] - 1) < .03, f"distance {r['L']:.0f} vs {r['route']:.0f} m"); ok(abs(r['drive'] / r['sec'] - 1) < .06, f"time {r['drive']:.0f} vs {r['sec']} s"); ok(r['named'] > .97, f"{r['named']*100:.0f}% laid onto mapped roads"); print('     climb', round(r['up']), 'planned', round(r['climb']))
     # rate, change of mind, undo, partial
     keys = "LWapp.ratings.map(r=>[r.name,r.v,r.keys.length,r.m])"

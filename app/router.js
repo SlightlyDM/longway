@@ -703,14 +703,14 @@ class Planner {
       if (nf & 1) add(at, 'signal'); if (nf & 8) add(at, 'rail'); if (nf & 16) add(at, 'cattle');
       if (g.deg(n) < 3 || (nf & 1) || ((g.flg[e] | g.flg[q >> 1]) & (F.LINK | F.ROUNDABOUT)) || g.cls[e] <= 1) continue;
       // who has to give way here? the smaller road, or the one that ends
-      const c1 = g.cls[e], back = d ^ 1; let big = 99, bigs = [], ahead = false; const dir = g.arrive(d);
+      const c1 = g.cls[e], back = d ^ 1; let big = 99, bigs = [], ahead = false, cross = 99; const dir = g.arrive(d);
       for (let k = g.off[n]; k < g.off[n + 1]; k++) {
         const z = g.adj[k]; if (z === back || (g.flg[z >> 1] & (F.LINK | F.ROUNDABOUT)) || g.cls[z >> 1] === FERRY) continue; const c = g.cls[z >> 1];
-        if (Math.abs(norm(g.hs[z] - dir)) < 40 && c <= c1) ahead = true;
+        if (Math.abs(norm(g.hs[z] - dir)) < 40 && c <= c1) ahead = true; else if (c < cross) cross = c;
         if (c < big) { big = c; bigs = [z]; } else if (c === big) bigs.push(z);
       }
       const through = bigs.length >= 2 && bigs.some((x, j) => bigs.some((y, k) => k > j && Math.abs(Math.abs(norm(g.hs[x] - g.hs[y])) - 180) < 45)), minor = through && (big < c1 || (big === c1 && !ahead));
-      if ((nf & 4)) add(at, 'allway'); else if ((nf & 2) && (minor || big > c1 || !through)) add(at, 'stop', minor ? name(bigs[0]) : ''); else if ((nf & 32) && minor) add(at, 'yield');
+      if (nf & 4) add(at, 'allway'); else if ((nf & 2) && (minor || !ahead)) add(at, 'stop', minor ? name(bigs[0]) : ''); else if ((nf & 2) && cross <= c1) add(at, 'likely'); else if ((nf & 32) && minor) add(at, 'yield');
       else if (minor && big <= 4 && g.mph[e] >= 40) add(at, 'likely', name(bigs[0]));
     }
     out.sort((a, b) => a.at - b.at);
@@ -859,7 +859,7 @@ LW.trace = function (g, x, y, D) {
   return { parts, Z };
 };
 // [share of the allowance, how many different first picks to try]; patience is in ms, for slower phones
-LW.TUNE = { steps: [[.35, 2], [.65, 2], [1, 2]], loops: [[.5, 5], [.75, 2], [1, 1]], patience: 9000, polish: 2, mus: [.6, 2, 6], evals: 120, first: [180, 40, 90, 20], same: 4, cuts: [.4, .15] };
+LW.TUNE = { steps: [[.35, 2], [.65, 2], [1, 2]], loops: [[.5, 2], [.75, 2], [1, 4]], patience: 9000, polish: 2, mus: [.6, 2, 6], evals: 120, first: [180, 40, 90, 20], same: 4, cuts: [.4, .15] };
 
 function rivalSide(P, n, d1, d2) {
   const g = P.g, me = norm(g.hs[d2] - g.arrive(d1)); let l = 0, r = 0;

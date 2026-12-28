@@ -535,7 +535,7 @@ def main():
     ctl.sort()
     c_id, c_kind, c_dir = (np.array([c[i] for c in ctl], np.int64) for i in range(3))
     signals, stops = c_id[c_kind == K_SIGNAL], c_id[np.isin(c_kind, (K_STOP, K_YIELD, K_ALLWAY))]
-    log("  " + ", ".join(f"{np.sum(c_kind == k):,} {n}" for k, n in ((1, "signals"), (2, "stop signs"), (6, "all-way stops"), (3, "yields"), (4, "rail crossings"), (5, "cattle guards"))))
+    log(f"  {len(ctl):,} signs and crossings: " + ", ".join(f"{sum(c[1] == k for c in ctl):,} {n}" for k, n in ((1, "signals"), (2, "stop signs"), (6, "all-way stops"), (3, "yields"), (4, "rail crossings"), (5, "cattle guards"))))
     log(f"  {len(places):,} places, {len(pois):,} stops of interest, {len(rules):,} turn rules")
     log("reading land and water")
     areas, area_names = read_areas(A.pbf)
@@ -696,7 +696,7 @@ def main():
     nflag[nid[inv[stp & (nid[inv] >= 0)]]] |= 2
     log("placing signs and signals")
     deg = np.bincount(np.concatenate([na, nb]), minlength=nn)
-    x_seg, x_kind, x_dir, x_at = controls(W, es, et, ew, L, c_id, c_kind, c_dir, deg, nid, inv, nflag)
+    x_seg, x_kind, x_dir, x_at = controls(W, es, et, eoff, L, c_id, c_kind, c_dir, deg, nid, inv, nflag)
     log(f"  {len(x_seg):,} along roads, {np.sum(nflag > 0):,} at junctions")
     log("sampling height along roads")
     h_off, h_z = heights(W.off, W.x, W.y, (W.flg & F_BRIDGE) > 0, es, et, ew, L, dem, ox, oy, DZ)
@@ -865,7 +865,7 @@ def main():
     log("done")
 
 
-def controls(W, es, et, ew, L, c_id, c_kind, c_dir, deg, nid, inv, nflag):
+def controls(W, es, et, eoff, L, c_id, c_kind, c_dir, deg, nid, inv, nflag):
     """
     Puts each sign, signal and crossing on the stretch of road it governs, and says which way of travel it is for.
     Mappers usually say. When they don't, a sign belongs to the junction it stands closest to.
@@ -881,7 +881,7 @@ def controls(W, es, et, ew, L, c_id, c_kind, c_dir, deg, nid, inv, nflag):
     kx = 111320 * np.cos(np.radians(W.y[P]))
     for p, w, c in zip(P.tolist(), way.tolist(), at[P].tolist()):
         k, d = int(c_kind[c]), int(c_dir[c])
-        a, b = np.searchsorted(ew, w), np.searchsorted(ew, w, side="right")
+        a, b = int(eoff[w]), int(eoff[w + 1])
         g = a + int(np.searchsorted(et[a:b], p))                      # segment whose end is at or after this point
         if g >= b:
             continue

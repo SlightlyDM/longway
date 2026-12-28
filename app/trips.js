@@ -40,7 +40,7 @@ LW.Trips = function (C) {
   }
   async function finish() {
     clearInterval(timer); const r = rec; rec = null; if (!r) return null;
-    try { if (r.m < 800) { await drop(r.id); return null; } const m = meta(r, true); await put(m, pack(r)); return m; } catch { return null; }
+    try { if (r.m < 800) { await drop(r.id); return null; } const m = meta(r, true); await put(m, pack(r)); if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); return m; } catch { return null; }
   }
   async function tidy() { try { for (const t of await list()) if (!t.done && !(rec && rec.id === t.id)) { if (t.meters < 800) await drop(t.id); else { t.done = true; await put(t); } } } catch { /* no storage here */ } }
   // a planned line as a track, so a trip driven through another app can be rated here too

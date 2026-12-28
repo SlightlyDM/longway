@@ -116,7 +116,7 @@ function initMap() {
   const last = store.get('view', null) || (inB(home) ? { ...home, z: 10 } : { lon: (b[0] + b[2]) / 2, lat: (b[1] + b[3]) / 2, z: demo ? 10.4 : 6 });
   LW.sources.bounds = b; LW.sources.shade = !!man.shade; LW.hills = S.set.hills; S.isNight = night(); document.documentElement.dataset.look = S.isNight ? 'night' : 'day';
   map = new maplibregl.Map({ container: 'map', style: LW.mapStyle(S.isNight, S.fun), center: [last.lon, last.lat], zoom: last.z, minZoom: 4.5, maxZoom: 18.5, attributionControl: false, pitchWithRotate: false, dragRotate: false, fadeDuration: 100 });
-  map.addControl(new maplibregl.AttributionControl({ compact: false }), 'bottom-left'); map.touchZoomRotate.disableRotation();
+  self.LWmap = map; map.addControl(new maplibregl.AttributionControl({ compact: false }), 'bottom-left'); map.touchZoomRotate.disableRotation();
   map.on('moveend', () => { if (!S.nav && !S.recap) { const c = map.getCenter(); store.set('view', { lon: c.lng, lat: c.lat, z: map.getZoom() }); } });
   // press and hold to pick a spot
   let t = null; const off = () => { clearTimeout(t); t = null; };
@@ -251,6 +251,8 @@ function start(sim, r = S.route, keep) {
   else { locate().then(m => { if (m) navFix(m); }); clearInterval(S.trafficT); S.trafficT = setInterval(checkTraffic, 300000); saveAround(r); }
   if (!S.raf) S.raf = requestAnimationFrame(frame);
 }
+// out of the driving view in one step: easing out of it could be cut short and leave the map off center
+const level = () => { map.stop(); map.jumpTo({ pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 } }); };
 function menu() {
   $('d-mute').textContent = S.set.voice ? 'Mute' : 'Unmute'; $('d-direct').textContent = S.trip && S.trip.loop ? 'Head home' : 'Go direct';
   if (S.sim) { $('d-direct').textContent = `Speed ${S.sim.k}×`; } $('d-end').textContent = 'End';
@@ -259,7 +261,7 @@ function save() { if (S.sim || demo) return; const r = S.trip; store.set('trip',
 function end() {
   clearInterval(S.simT); clearInterval(S.trafficT); S.nav = null; S.sim = null; S.trip = null; document.body.classList.remove('drive', 'free'); $('bend').hidden = true; $('ahead').hidden = true; store.del('trip'); const drove = T.finish();
   if (lock) { lock.release().catch(() => {}); lock = null; } if ('speechSynthesis' in self) speechSynthesis.cancel();
-  map.easeTo({ pitch: 0, bearing: 0, duration: 400, padding: { top: 0, bottom: 0, left: 0, right: 0 } });
+  level();
   if (S.route) { drawRoute(S.route); fit(S.route); showResult(); } else drawRoute(null); buttons(); if (demo) return;
   drove.then(m => { if (S.nav) return; if (m && m.meters > 2400) T.open(m.id, 'drive'); else if (m) toast('Trip saved', 'Recap', () => T.open(m.id, 'drive')); checkUpdates(); applyUpdate(); });
 }

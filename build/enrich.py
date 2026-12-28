@@ -106,7 +106,10 @@ def _shade_tile(a):
     H, Wd = d.shape
     rr, cc = np.clip(np.arange(r - P, r + 256 + P), 0, H - 1), np.clip(np.arange(c - P, c + 256 + P), 0, Wd - 1)
     e = ndimage.gaussian_filter(d[np.ix_(rr, cc)].astype(np.float32) / 4, .8)
-    ok = k[np.ix_(rr // 256, cc // 256)] if z == SHADE["z"] else None
+    up = 2 ** (SHADE["z"] - z)                         # which of the original squares each spot came from, and did we have it?
+    kr = ((y * 256 + np.arange(-P, 256 + P)) * up + up // 2) // 256 - SHADE["ky"]; kc = ((x * 256 + np.arange(-P, 256 + P)) * up + up // 2) // 256 - SHADE["kx"]
+    inside = ((kr >= 0) & (kr < k.shape[0]))[:, None] & ((kc >= 0) & (kc < k.shape[1]))[None]
+    ok = k[np.ix_(np.clip(kr, 0, k.shape[0] - 1), np.clip(kc, 0, k.shape[1] - 1))] & inside
     n = 2.0 ** z
     lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + .5) / n))))
     px = 40075016.7 / (256 * n) * math.cos(math.radians(lat))
@@ -118,8 +121,7 @@ def _shade_tile(a):
         t = math.radians(az)
         s = s + w * (1 + (-gx * math.sin(t) + gy * math.cos(t))) / np.sqrt(1 + gx * gx + gy * gy)
     s = s[P:-P, P:-P] - 1
-    if ok is not None:
-        s = np.where(ndimage.binary_erosion(ok, iterations=3, border_value=1)[P:-P, P:-P], s, 0)
+    s = np.where(ndimage.binary_erosion(ok, iterations=3, border_value=1)[P:-P, P:-P], s, 0)
     v = np.where(s < 0, np.clip((-s - .035) / .62, 0, 1) * DARK, -np.clip((s - .045) / .3, 0, 1) * LIGHT)
     q = np.round(v).astype(np.int16)
     if not q.any():
@@ -139,7 +141,7 @@ def shade(out, dem, known, ox, oy, DZ, workers, log):
     lst, size = {}, 0
     d, fx, fy, k = dem, int(ox) // 256, int(oy) // 256, known
     for z in range(DZ, 4, -1):
-        SHADE.update(d=d, fx=fx, fy=fy, k=k, z=DZ, out=out)
+        SHADE.update(d=d, fx=fx, fy=fy, k=k, kx=int(ox) // 256, ky=int(oy) // 256, z=DZ, out=out)
         jobs = [(z, fx + i, fy + j) for j in range(d.shape[0] // 256) for i in range(d.shape[1] // 256) if z < DZ or k[j, i]]
         gc.collect(); gc.freeze()
         with get_context("fork").Pool(max(1, workers)) as pool:
