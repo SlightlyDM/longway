@@ -368,7 +368,7 @@ class Planner {
       if (seen.has(e)) { rep += x; dull += x; } else { const v = worth(f[e]); fun += x * v; dull += x * (1 - v); seen.add(e); }
       if (i) { const c = this.turn(ds[i - 1], ds[i]); time += c === INF ? 60 : c; }
     }
-    return { time, fun, dull, rep, J: fun - .06 * dull - REP * rep - bad };
+    return { time, fun, dull, rep, J: fun - .06 * dull - REP * rep - bad + .1 * Math.min(time, this.fill || 0) };
   }
 
   /* strings together neighboring high-scoring segments into stretches worth a detour */
@@ -427,6 +427,7 @@ class Planner {
     // A bigger allowance changes which stretches the search tries first, and that alone can land it on a worse trip.
     // So plan a shorter one first, then see whether adding to it beats starting over with the full allowance.
     const steps = B ? (extra > 900 ? T.steps : [[1, 2]]) : T.loops, share = { extra }, t0 = Date.now();
+    this.fill = B ? 0 : extra * .9;                                   // on a loop, using the time you asked for is worth a little too
     steps.forEach(([k, starts], i) => {
       const r = this.plan_(A, B, extra * k, { ...o, share, starts, until: t0 + T.patience, from: best, progress: f => prog((i + f) / steps.length) });
       if (r && (!best || r.m.J >= best.m.J)) best = r;
@@ -486,7 +487,8 @@ class Planner {
     for (const k of LW.TUNE.cuts) pool.push(...this.chains(mask, room * k, dim, true));      // the same roads in shorter pieces, for tighter fits
     prog(.55);
     // Threading in stretches one at a time depends on which goes in first, so try a few openers and keep the best trip.
-    const base0 = best, openers = [], starts = o.starts || 1; let champ = null;
+    // Alternating between a wide look and a short one finds different kinds of trips: one big far road, or several near ones.
+    let tries = 0; const base0 = best, openers = [], starts = o.starts || 1; let champ = null;
     // searches into the start of a stretch, and out of its end
     const into = (d, lim) => this.tree([{ d, cost: W[d >> 1], time: this.T[d >> 1], fun: this.T[d >> 1] * worth(this.f[d >> 1]) }], W, true, { turnK: tk, maxTime: Math.min(Tmax, lim), mask });
     const outOf = (d, lim) => this.tree([{ d, cost: W[d >> 1], time: this.T[d >> 1], fun: this.T[d >> 1] * worth(this.f[d >> 1]) }], W, false, { turnK: tk, maxTime: Math.min(Tmax, lim), mask });
@@ -525,7 +527,7 @@ class Planner {
       });
       if (!cand.length) break;
       cand.sort((a, b) => b.s - a.s);
-      let pick = null, left = LW.TUNE.evals * (loop && round === 0 ? 1.5 : 1); const evals = [], spot = new Map();
+      let pick = null, left = round ? LW.TUNE.evals : LW.TUNE.first[tries++ % LW.TUNE.first.length]; const evals = [], spot = new Map();
       for (const { li, c } of cand) {
         // the top of the list is often one far road cut a dozen ways, so only a few from any one place
         const mid = g.head(c.ds[c.ds.length >> 1]), at = Math.round(g.lat[mid] / 8e4) * 1e4 + Math.round(g.lon[mid] / 9e4), had = spot.get(at) || 0;
@@ -857,7 +859,7 @@ LW.trace = function (g, x, y, D) {
   return { parts, Z };
 };
 // [share of the allowance, how many different first picks to try]; patience is in ms, for slower phones
-LW.TUNE = { steps: [[.35, 2], [.65, 1], [1, 1]], loops: [[.5, 5], [.75, 2], [1, 1]], patience: 9000, polish: 2, mus: [.6, 2, 6], evals: 120, same: 4, cuts: [.4, .15] };
+LW.TUNE = { steps: [[.35, 2], [.65, 2], [1, 2]], loops: [[.5, 5], [.75, 2], [1, 1]], patience: 9000, polish: 2, mus: [.6, 2, 6], evals: 120, first: [180, 40, 90, 20], same: 4, cuts: [.4, .15] };
 
 function rivalSide(P, n, d1, d2) {
   const g = P.g, me = norm(g.hs[d2] - g.arrive(d1)); let l = 0, r = 0;
