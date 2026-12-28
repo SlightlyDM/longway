@@ -1,4 +1,4 @@
-name: Best three hours
+name: Trial
 on:
   push:
     branches: [best-drive]
@@ -10,4 +10,6 @@ jobs:
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v6
-      - run: pip install -q playwright pillow && python -u test/best_pic.py
+      - run: node --max-old-space-size=9000 test/bench.js
+        env:
+          VARIANTS: "[{n1:'old',f:'test/old_router.js'},{n1:'rep',f:'app/router.js',t:{repv:2,ladder:[1],polish:0}},{n1:'lad',f:'app/router.js',t:{repv:2,ladder:[1,.7,.45],polish:0}},{n1:'pol',f:'app/router.js',t:{repv:2,ladder:[1,.7,.45],polish:2}}]"

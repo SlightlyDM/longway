@@ -1,0 +1,23 @@
+// compares versions of the planner on the live Texas roads
+const fs = require('fs'), BASE = 'https://slightlydm.github.io/longway/', real = fetch, mem = new Map();
+globalThis.fetch = async (u, o) => { u = String(u); if (!u.startsWith(BASE)) return real(u, o); if (!mem.has(u)) { let r; for (let i = 0; i < 5; i++) { try { r = await real(u); break; } catch (e) { await new Promise(s => setTimeout(s, 800 * (i + 1))); } } mem.set(u, r.ok ? new Uint8Array(await r.arrayBuffer()) : null); } const b = mem.get(u); return b ? new Response(b) : new Response('', { status: 404 }); };
+const worth = f => Math.max(0, Math.min(1, (f - .15) / .45));
+function make(file, tune) {
+  const G = {}; new Function('self', fs.readFileSync(file, 'utf8'))(G); const LW = G.LW; if (tune && LW.TUNE) { Object.assign(LW.TUNE, tune); if (tune.repv) LW.TUNE.rep(tune.repv); }
+  const wait = new Map(); let id = 0; const self = { postMessage(m) { const w = wait.get(m.id); if (w && (m.type === 'route' || m.type === 'error')) { wait.delete(m.id); w(m); } } };
+  new Function('self', 'importScripts', 'LW', fs.readFileSync(__dirname + '/../app/worker.js', 'utf8'))(self, undefined, LW);
+  return { self, ask: d => new Promise(ok => { d.id = ++id; wait.set(d.id, ok); self.onmessage({ data: { type: 'plan', ...d } }); }) };
+}
+const look = r => { let fun = 0, dull = 0, rep = 0, repM = 0, good = 0; const seen = new Set(), rd = []; for (const g of r.segs) { const x = r.tcum[g.b] - r.tcum[g.a], L = r.cum[g.b] - r.cum[g.a]; if (seen.has(g.e)) { rep += x; dull += x; repM += L; } else { const v = worth(g.f); fun += x * v; dull += x * (1 - v); if (g.f >= .4) good += L; seen.add(g.e); } const st = r.steps.filter(q => q.i <= g.a).pop(), n = (st && st.road) || '?', l = rd[rd.length - 1]; if (l && l.n === n) l.L += L; else rd.push({ n, L }); }
+  return { J: (fun - .06 * dull - 2 * rep) / 60, min: r.seconds / 60, mi: r.meters / 1609, good: good / 1609, rep: repM / 1609, road: rd.filter(x => x.L > 2500).map(x => x.n + ' ' + Math.round(x.L / 1609)).join(' > ') }; };
+const P = { Medina: [29.79661, -99.24643], CampWood: [29.66911, -100.01173], Bandera: [29.72661, -99.07365], Leakey: [29.72883, -99.76145], Kerrville: [30.0474, -99.1403], Austin: [30.2672, -97.7431], Llano: [30.7593, -98.675], Conroe: [30.3119, -95.4561], Brenham: [30.1669, -96.3977], PipeCreek: [29.7236, -98.9353], Woodlands: [30.1658, -95.4613], Navasota: [30.388, -96.0878], Fredericksburg: [30.2752, -98.872] };
+const pt = n => ({ lat: P[n][0], lon: P[n][1] });
+(async () => {
+  const man = await (await fetch(BASE + 'data/manifest.json')).json(), V = eval(process.env.VARIANTS), long = process.env.ROADS === '1';
+  const trips = (process.env.TRIPS || 'Medina-CampWood,Bandera-CampWood,Bandera-Leakey,Kerrville-Leakey,Austin-Llano,Conroe-Brenham,Woodlands-Navasota,PipeCreek-Woodlands').split(',').filter(Boolean), loops = (process.env.LOOPS || 'Woodlands,Conroe,Leakey,Austin').split(',').filter(Boolean);
+  for (const v of V) { v.m = make(v.f, v.t); v.m.self.onmessage({ data: { type: 'init', base: BASE, man } }); v.m.self.onmessage({ data: { type: 'prefs', prefs: { weights: { curves: 1, hills: 1, quiet: 1, scenery: 1 }, avoid: { gravel: true, tolls: true, freeways: false, streets: true }, when: '2026-12-26T09:00:00' }, ratings: [] } }); v.sum = 0; v.ms = 0; v.drop = 0; v.rep = 0; v.n = 0; v.good = 0; v.max = 0; }
+  const run = async (name, args, xs) => { const last = V.map(() => null); for (const x of xs) { const out = []; for (const [i, v] of V.entries()) { await v.m.ask({ ...args, extra: 0, ...(args.loop ? { extra: 1800 } : {}) }); const t = performance.now(), r = await v.m.ask({ ...args, extra: x * 60 }), ms = performance.now() - t; if (r.type === 'error') { out.push('none'); continue; } const q = look(r.route); if (!args.loop && last[i] && q.J < last[i].J - .5) v.drop++; last[i] = q; v.sum += q.J; v.good += q.good; v.ms += ms; v.max = Math.max(v.max, ms); v.rep += q.rep; v.n++; out.push(`${v.n1} J${q.J.toFixed(1)} ${q.min.toFixed(0)}m ${q.good.toFixed(0)}/${q.mi.toFixed(0)}mi rep${q.rep.toFixed(1)} ${(ms / 1000).toFixed(1)}s${long ? ' [' + q.road + ']' : ''}`); } console.log('B', name, x, '|', out.join(' | ')); } };
+  for (const t of trips) { const [a, b] = t.split('-'); await run(t, { from: pt(a), to: pt(b) }, [30, 60, 75, 90, 120, 150, 180, 240]); }
+  for (const l of loops) await run('loop ' + l, { from: pt(l), loop: true }, [60, 90, 120, 180, 240]);
+  for (const v of V) console.log('SUM', v.n1, 'J', v.sum.toFixed(0), 'good', v.good.toFixed(0), 'drops', v.drop, 'repeated', v.rep.toFixed(1), 'avg s', (v.ms / v.n / 1000).toFixed(2), 'max s', (v.max / 1000).toFixed(1)); process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });

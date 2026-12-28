@@ -42,6 +42,8 @@ LW.fun = function (C, H, Q, S, mph, cls, flg, sigKm, w) {
 };
 // what counts as time well spent: nothing below .15, full marks from .6
 const worth = f => clamp((f - .15) / .45, 0, 1);
+// a minute spent driving a road for the second time takes away this many good minutes
+let REP = 2;
 
 /* ---------------------------------------------------------- block decoding */
 LW.decodeBlock = function (u8) {
@@ -353,7 +355,7 @@ class Planner {
       if (seen.has(e)) { rep += x; dull += x; } else { const v = worth(f[e]); fun += x * v; dull += x * (1 - v); seen.add(e); }
       if (i) { const c = this.turn(ds[i - 1], ds[i]); time += c === INF ? 60 : c; }
     }
-    return { time, fun, dull, rep, J: fun - .06 * dull - 1.15 * rep - bad };
+    return { time, fun, dull, rep, J: fun - .06 * dull - REP * rep - bad };
   }
 
   /* strings together neighboring high-scoring segments into stretches worth a detour */
@@ -408,18 +410,23 @@ class Planner {
   /* ---- main entry. A, B are snap() results; B null means a loop. extra in seconds
      (for a loop it is the whole trip length). */
   plan(A, B, extra, o = {}) {
-    let r = this.plan_(A, B, extra, o);
-    // plenty of time left over can mean the search painted itself into a corner; a tighter plan is sometimes better
-    if (r && extra > 1500 && r.m.time - (B && r.direct ? r.direct.m.time : 0) < extra * .7) {
-      const q = this.plan_(A, B, extra * .55, { ...o, progress: null }); if (q && q.m.J > r.m.J + 20) { r = q; r.extra = extra; }
-    }
-    return r;
+    let best = null; const prog = o.progress || (() => {}), T = LW.TUNE;
+    // A bigger allowance changes which stretches the search tries first, and that alone can land it on a worse trip.
+    // So plan at a few smaller allowances as well, and keep whichever trip is best.
+    const steps = B ? (extra > 600 ? T.ladder : [1]) : T.loops, share = {};
+    steps.forEach((k, i) => {
+      const r = this.plan_(A, B, extra * k, { ...o, share, progress: f => prog((i + f) / steps.length) });
+      if (r && (!best || r.m.J > best.m.J + (i ? 1 : 0))) best = r;
+    });
+    if (best) best.extra = extra;
+    return best;
   }
   plan_(A, B, extra, o = {}) {
     const loop = !B; if (loop) B = A;
     const tk = 1, W0 = this.weights(0), g = this.g, prog = o.progress || (() => {});
-    let direct = null, T0 = 0;
-    if (!loop) {
+    const share = o.share || {};
+    let direct = share.direct || null, T0 = 0;
+    if (!loop && !direct) {
       if (A.e === B.e) {
         const d = B.r >= A.r ? 2 * A.e : 2 * A.e + 1;
         if (this.ok(d)) direct = [d];
@@ -428,15 +435,17 @@ class Planner {
       const p = this.bestEnd(F0, B, W0);
       if (p && (!direct || p.cost < this.measure(direct, A, B).time)) direct = p.ds;
       if (!direct) return null;
-      T0 = this.measure(direct, A, B).time;
+      share.direct = direct;
     }
+    if (!loop) T0 = this.measure(direct, A, B).time;
     const base = { ds: direct, m: direct && this.measure(direct, A, B) };
     if (extra <= 30 && !loop) return { ds: direct, m: base.m, direct: base, extra: 0, chains: [] };
     prog(.2);
     const Tmax = loop ? extra * 1.04 : T0 + extra * 1.02;
     // everything that can be reached and still make it on time
-    const TF = this.tree(this.startSeeds(A, W0, tk), W0, false, { turnK: tk, maxTime: Tmax });
-    const TB = this.tree(this.endSeeds(B, W0), W0, true, { turnK: tk, maxTime: Tmax });
+    // (the first step has the biggest allowance, so its searches cover the smaller ones too)
+    const TF = share.TF = share.TF || this.tree(this.startSeeds(A, W0, tk), W0, false, { turnK: tk, maxTime: Tmax });
+    const TB = share.TB = share.TB || this.tree(this.endSeeds(B, W0), W0, true, { turnK: tk, maxTime: Tmax });
     const mask = new Uint8Array(g.M); let reach = 0;
     for (let e = 0; e < g.M; e++) {
       const x = Math.min(TF.tm[2 * e] + TB.tm[2 * e] || INF, TF.tm[2 * e + 1] + TB.tm[2 * e + 1] || INF);
@@ -462,7 +471,7 @@ class Planner {
     const pool = this.chains(mask, loop ? extra : extra + T0 * .3, dim);
     prog(.55);
     // Threading in stretches one at a time depends on which goes in first, so try a few openers and keep the best trip.
-    const base0 = best, openers = [], starts = loop ? 3 : g.M < 160000 ? 2 : 1; let champ = null;
+    const base0 = best, openers = [], starts = loop ? LW.TUNE.openers : g.M < 160000 ? 2 : 1; let champ = null;
     const grow = () => {
     let best = base0;
     // the trip as a list of legs; each leg knows the searches out of its start and into its end
@@ -531,6 +540,24 @@ class Planner {
       const nl = legs.slice(); nl[i] = { ...legs[i], ds: p };
       const ds = join(nl), m = this.measure(ds, A, B);
       if (m.time <= Tmax && m.J > cur.m.J) { cur = { ds, m }; legs = nl; }
+    }
+    // polish: with everything else settled, is there a better way between two of the good stretches?
+    for (let pass = 0; pass < LW.TUNE.polish; pass++) {
+      let gained = false;
+      for (let i = 0; i < legs.length && legs.length > 1; i++) {
+        if (!legs[i].ds) continue; const others = new Set(); legs.forEach((l, j) => { if (j !== i && l.ds) for (const d of l.ds) others.add(d >> 1); if (l.chain) for (const d of l.chain) others.add(d >> 1); });
+        const pv = i ? legs[i - 1].chain : null, nx = legs[i].chain; let top = null;
+        for (const k of LW.TUNE.mus) {
+          const W2 = this.weights(k, dim); for (const e of others) W2[e] *= 6;
+          const seeds = pv ? [{ d: pv[pv.length - 1], cost: 0, time: 0 }] : this.startSeeds(A, W2, tk), stop = nx ? [nx[0]] : this.endSeeds(B, W2).map(s => s.d);
+          const tr = this.tree(seeds, W2, false, { turnK: tk, maxTime: this.legTime(legs[i]).t + Math.max(300, Tmax - cur.m.time), mask, stop });
+          let p; if (nx) { if (!(tr.cost[nx[0]] < INF)) continue; p = this.path(tr, nx[0]); p.pop(); } else { const b = this.bestEnd(tr, B, W2); if (!b) continue; p = b.ds; }
+          if (pv) p.shift(); const nl = legs.slice(); nl[i] = { ...legs[i], ds: p };
+          const ds = join(nl), m = this.measure(ds, A, B); if (m.time <= Tmax && m.J > (top ? top.m.J : cur.m.J + 5)) top = { ds, m, nl };
+        }
+        if (top) { cur = { ds: top.ds, m: top.m }; legs = top.nl; gained = true; }
+      }
+      if (!gained) break;
     }
     return { cur, inserted };
     };
@@ -697,6 +724,7 @@ class Planner {
   }
 }
 LW.Planner = Planner;
+LW.TUNE = { ladder: [1, .7, .45], loops: [1], polish: 2, mus: [.6, 2, 6], openers: 3, rep(v) { REP = v; } };
 
 function rivalSide(P, n, d1, d2) {
   const g = P.g, me = norm(g.hs[d2] - g.arrive(d1)); let l = 0, r = 0;
