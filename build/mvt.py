@@ -267,8 +267,9 @@ def build(out, W, es, et, ew, eoff, cls, flg, lev, keep, areas, places, area_nam
             G["river"] = (g, shapely.STRtree(g), rkind[rm])
         pp = [i for i, p in enumerate(pl) if z >= PLACE_Z.get(p[1], 12) and (p[1] != "city" or z >= 7 or p[4] > 150000)]
         G["pts"] = [("place", pxy[pp] * N, [{"n": pl[i][0], "k": pl[i][1], "p": int(max(0, 10 * math.log10(pl[i][4] + 1)))} for i in pp])]
-        if z >= 11 and len(oxy):
-            G["pts"].append(("poi", oxy * N, [{"k": p[0], "n": p[1]} for p in pois]))
+        oo = [i for i, p in enumerate(pois) if z >= p[5]]
+        if oo:
+            G["pts"].append(("poi", oxy[oo] * N, [{"k": pois[i][0], "n": pois[i][1], **({"e": max(0, round(pois[i][4] * 3.28084))} if pois[i][4] > 0 else {})} for i in oo]))
         G["out"] = out
         c = merc(np.array([bbox[0], bbox[2]]), np.array([bbox[3], bbox[1]])) * N
         jobs = [(z, x, y) for x in range(int(c[0, 0]), int(c[1, 0]) + 1) for y in range(int(c[0, 1]), int(c[1, 1]) + 1)]

@@ -359,7 +359,7 @@ class Planner {
   }
 
   /* strings together neighboring high-scoring segments into stretches worth a detour */
-  chains(mask, budget, dim) {
+  chains(mask, budget, dim, some) {
     const g = this.g, f = this.f, T = this.T, M = g.M;
     const vals = [];
     let tot = 0;
@@ -404,7 +404,7 @@ class Planner {
       if (ds.every(d => !(g.flg[d >> 1] & F.ONEWAY))) out.push({ ds: ds.map(d => d ^ 1).reverse(), t, v, l });
     }
     out.sort((a, b) => b.v - a.v);
-    return out.slice(0, 900);
+    return out.slice(0, some ? 450 : 900);
   }
 
   /* ---- main entry. A, B are snap() results; B null means a loop. extra in seconds
@@ -418,7 +418,7 @@ class Planner {
       const r = this.plan_(A, B, extra * k, { ...o, share, progress: f => prog((i + f) / steps.length) });
       if (r && (!best || r.m.J > best.m.J + (i ? 1 : 0))) best = r;
     });
-    if (best) best.extra = extra;
+    if (best) { if (best.polish) { const c = best.polish(); best.ds = c.ds; best.m = c.m; } best.extra = extra; }
     return best;
   }
   plan_(A, B, extra, o = {}) {
@@ -468,7 +468,8 @@ class Planner {
       if (!W) { W = this.weights(1, dim); Fm = this.tree(this.startSeeds(A, W, tk), W, false, { turnK: tk, maxTime: Tmax, mask }); }
     } else { W = this.weights(3, dim); Fm = this.tree(this.startSeeds(A, W, tk), W, false, { turnK: tk, maxTime: Tmax, mask }); }
     const Bm = this.tree(this.endSeeds(B, W), W, true, { turnK: tk, maxTime: Tmax, mask });
-    const pool = this.chains(mask, loop ? extra : extra + T0 * .3, dim);
+    const room = loop ? extra : extra + T0 * .3, pool = this.chains(mask, room, dim);
+    for (const k of LW.TUNE.cuts) pool.push(...this.chains(mask, room * k, dim, true));      // the same roads in shorter pieces, for tighter fits
     prog(.55);
     // Threading in stretches one at a time depends on which goes in first, so try a few openers and keep the best trip.
     const base0 = best, openers = [], starts = loop ? LW.TUNE.openers : g.M < 160000 ? 2 : 1; let champ = null;
@@ -503,8 +504,11 @@ class Planner {
       });
       if (!cand.length) break;
       cand.sort((a, b) => b.s - a.s);
-      let pick = null; const evals = [];
-      for (const { li, c } of cand.slice(0, loop && round === 0 ? 40 : 14)) {
+      let pick = null, left = LW.TUNE.evals * (loop && round === 0 ? 1.5 : 1); const evals = [], spot = new Map();
+      for (const { li, c } of cand) {
+        // the top of the list is often one far road cut a dozen ways, so only a few from any one place
+        const mid = g.head(c.ds[c.ds.length >> 1]), at = Math.round(g.lat[mid] / 8e4) * 1e4 + Math.round(g.lon[mid] / 9e4), had = spot.get(at) || 0;
+        if (had >= LW.TUNE.same) continue; spot.set(at, had + 1); if (left-- <= 0) break;
         const leg = legs[li], c0 = c.ds[0], ck = c.ds[c.ds.length - 1];
         const p1 = this.path(leg.F, c0); p1.pop(); const p2 = this.path(leg.B, ck); p2.shift();
         if (!leg.first) p1.shift(); if (!leg.last) p2.pop();
@@ -541,30 +545,31 @@ class Planner {
       const ds = join(nl), m = this.measure(ds, A, B);
       if (m.time <= Tmax && m.J > cur.m.J) { cur = { ds, m }; legs = nl; }
     }
-    // polish: with everything else settled, is there a better way between two of the good stretches?
-    for (let pass = 0; pass < LW.TUNE.polish; pass++) {
-      let gained = false;
-      for (let i = 0; i < legs.length && legs.length > 1; i++) {
-        if (!legs[i].ds) continue; const others = new Set(); legs.forEach((l, j) => { if (j !== i && l.ds) for (const d of l.ds) others.add(d >> 1); if (l.chain) for (const d of l.chain) others.add(d >> 1); });
-        const pv = i ? legs[i - 1].chain : null, nx = legs[i].chain; let top = null;
-        for (const k of LW.TUNE.mus) {
-          const W2 = this.weights(k, dim); for (const e of others) W2[e] *= 6;
-          const seeds = pv ? [{ d: pv[pv.length - 1], cost: 0, time: 0 }] : this.startSeeds(A, W2, tk), stop = nx ? [nx[0]] : this.endSeeds(B, W2).map(s => s.d);
-          const tr = this.tree(seeds, W2, false, { turnK: tk, maxTime: this.legTime(legs[i]).t + Math.max(300, Tmax - cur.m.time), mask, stop });
-          let p; if (nx) { if (!(tr.cost[nx[0]] < INF)) continue; p = this.path(tr, nx[0]); p.pop(); } else { const b = this.bestEnd(tr, B, W2); if (!b) continue; p = b.ds; }
-          if (pv) p.shift(); const nl = legs.slice(); nl[i] = { ...legs[i], ds: p };
-          const ds = join(nl), m = this.measure(ds, A, B); if (m.time <= Tmax && m.J > (top ? top.m.J : cur.m.J + 5)) top = { ds, m, nl };
+    return { cur, inserted, polish: () => {
+      // polish: with everything else settled, is there a better way between two of the good stretches?
+      for (let pass = 0; pass < LW.TUNE.polish; pass++) {
+        let gained = false;
+        for (let i = 0; i < legs.length && legs.length > 1; i++) {
+          if (!legs[i].ds) continue; const others = new Set(); legs.forEach((l, j) => { if (j !== i && l.ds) for (const d of l.ds) others.add(d >> 1); if (l.chain) for (const d of l.chain) others.add(d >> 1); });
+          const pv = i ? legs[i - 1].chain : null, nx = legs[i].chain; let top = null;
+          for (const k of LW.TUNE.mus) {
+            const W2 = this.weights(k, dim); for (const e of others) W2[e] *= 6;
+            const seeds = pv ? [{ d: pv[pv.length - 1], cost: 0, time: 0 }] : this.startSeeds(A, W2, tk), stop = nx ? [nx[0]] : this.endSeeds(B, W2).map(s => s.d);
+            const tr = this.tree(seeds, W2, false, { turnK: tk, maxTime: this.legTime(legs[i]).t + Math.max(300, Tmax - cur.m.time), mask, stop });
+            let p; if (nx) { if (!(tr.cost[nx[0]] < INF)) continue; p = this.path(tr, nx[0]); p.pop(); } else { const b = this.bestEnd(tr, B, W2); if (!b) continue; p = b.ds; }
+            if (pv) p.shift(); const nl = legs.slice(); nl[i] = { ...legs[i], ds: p };
+            const ds = join(nl), m = this.measure(ds, A, B); if (m.time <= Tmax && m.J > (top ? top.m.J : cur.m.J + 5)) top = { ds, m, nl };
+          }
+          if (top) { cur = { ds: top.ds, m: top.m }; legs = top.nl; gained = true; }
         }
-        if (top) { cur = { ds: top.ds, m: top.m }; legs = top.nl; gained = true; }
+        if (!gained) break;
       }
-      if (!gained) break;
-    }
-    return { cur, inserted };
+      return cur; } };
     };
     for (let k = 0; k < starts; k++) { const n = openers.length, t = grow(); if (t && (!champ || t.cur.m.J > champ.cur.m.J)) champ = t; prog(.6 + .35 * (k + 1) / starts); if (openers.length === n) break; }
     if (!champ) return null;
     prog(.96);
-    return { ds: champ.cur.ds, m: champ.cur.m, direct: base, extra, chains: champ.inserted, reach };
+    return { ds: champ.cur.ds, m: champ.cur.m, direct: base, extra, chains: champ.inserted, reach, polish: champ.polish };
   }
   lean(ds, A, toward) {
     const g = this.g; let x = 0, y = 0;
@@ -724,7 +729,7 @@ class Planner {
   }
 }
 LW.Planner = Planner;
-LW.TUNE = { ladder: [1, .7, .45], loops: [1], polish: 2, mus: [.6, 2, 6], openers: 3, rep(v) { REP = v; } };
+LW.TUNE = { ladder: [1, .6], loops: [1], polish: 2, mus: [.6, 2, 6], openers: 3, evals: 60, same: 3, cuts: [.35], rep(v) { REP = v; } };
 
 function rivalSide(P, n, d1, d2) {
   const g = P.g, me = norm(g.hs[d2] - g.arrive(d1)); let l = 0, r = 0;
