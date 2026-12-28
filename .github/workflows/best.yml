@@ -7,32 +7,11 @@ permissions:
 jobs:
   best:
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-      - uses: actions/cache@v5
-        with:
-          path: cache
-          key: trial-raw-1
-      - uses: actions/cache@v5
-        id: site
-        with:
-          path: site/data
-          key: trial-site-${{ hashFiles('build/*.py') }}
-      - run: pip install -q -r build/requirements.txt playwright
-      - name: Build Texas
-        if: steps.site.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p cache
-          [ -f cache/texas.osm.pbf ] || curl -fL --retry 5 --retry-delay 20 -o cache/texas.osm.pbf https://download.geofabrik.de/north-america/us/texas/texas-latest.osm.pbf
-          python build/build_data.py --pbf cache/texas.osm.pbf --out site --region Texas --cache cache --ocean download
-          rm -rf cache/ocean
-      - run: du -sh site/data/* && free -g && cp -r app/. site/ && df -h . | tail -1
-      - run: node --max-old-space-size=9000 test/slider.js "$PWD/site" "Medina@29.8/-99.2>Camp Wood,Bandera@29.7/-99.1>Leakey,Conroe@30.3/-95.5>Brenham,Pipe Creek@29.7/-98.9>The Woodlands@30.2/-95.5,Austin@30.3/-97.7>Llano@30.7/-98.7,The Woodlands@30.2/-95.5>Navasota,The Woodlands@30.2/-95.5,Leakey" || true
-      - run: python -u test/views.py site state:31.2,-101,5.4 border:29.4,-102.6,7.2 houston:30.2,-95.6,9.6 davis:30.65,-104.05,10
-      - run: python -u test/trips.py site tx '[[29.7966,-99.2464],[29.6691,-100.0117],"Camp Wood"]' || true
-      - run: python -u test/trips.py site hou '[[30.1658,-95.4613],[30.388,-96.0878],"Navasota"]' || true
+      - run: pip install -q playwright pillow
+      - run: curl -s https://slightlydm.github.io/longway/app.js | grep -oE "VERSION = '[^']*'|NEWS = '[^']*'"
+      - run: python -u test/trips.py https://slightlydm.github.io/longway/ live '[[30.1658,-95.4613],[30.388,-96.0878],"Navasota"]'
+      - run: node test/slider.js https://slightlydm.github.io/longway/ "The Woodlands@30.2/-95.5>Navasota,Bandera@29.7/-99.1>Leakey"
       - run: python test/pics_to_log.py
