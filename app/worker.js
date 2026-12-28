@@ -79,19 +79,27 @@ function pack(res, A, B, extra) {
   r.partial = missing > 0; r.budget = extra; r.trafficDelay = 0;
   return r;
 }
+// Trips already worked out for the same start and finish. Sliding to more time should never show something worse than before.
+let found = { key: '', list: [] };
 async function plan(m) {
   const id = m.id, to = m.loop ? m.from : m.to, L = LW.hav(m.from.lat, m.from.lon, to.lat, to.lon), locals = [m.from, to];
   const wide = m.loop ? m.extra * 15.5 / 1.1 : L * 1.15 + m.extra * 15.5 + 8000;
   say(id, .03);
   await load(pick(m.from, to, Math.max(wide, L * 1.25 + 12000), locals), id, .03, .5);
   usePrefs(m.delays && delaysToSegments(m.delays));
-  const A = planner.snap(m.from.lat, m.from.lon, { heading: m.heading, max: m.heading != null ? 200 : 4000 }) || planner.snap(m.from.lat, m.from.lon, { max: 4000 });
-  const B = m.loop ? null : planner.snap(to.lat, to.lon, { max: 6000 });
+  let A = planner.snap(m.from.lat, m.from.lon, { heading: m.heading, max: m.heading != null ? 200 : 4000 }) || planner.snap(m.from.lat, m.from.lon, { max: 4000 });
+  let B = m.loop ? null : planner.snap(to.lat, to.lon, { max: 6000 });
   if (!A) throw new Error('nostart'); if (!m.loop && !B) throw new Error('noend');
   if (!m.another) lastFun = new Set();
   const o = { progress: f => say(id, .5 + f * .45), toward: m.toward, dim: lastFun.size ? lastFun : null };
   let res = planner.plan(A, B, m.extra, o);
   if (!res) throw new Error('noroute');
+  if (!m.another && !m.delays && m.heading == null) {
+    const key = JSON.stringify([m.from, to, !!m.loop, m.toward, prefs, ratings.length && ratings[ratings.length - 1].t, ratings.length]); if (found.key !== key) found = { key, list: [] };
+    const d0 = m.loop ? 0 : res.direct.m.time, lim = d0 + m.extra * 1.02 + 30, old = found.list.filter(q => q.time <= lim && (!m.loop || q.time > m.extra * .75)).sort((a, b) => b.J - a.J)[0];
+    found.list.push({ J: res.m.J, time: res.m.time, ds: Array.from(res.ds), A, B, blocks: graphKey }); if (found.list.length > 14) found.list.shift();
+    if (old && old.J > res.m.J + 2) { await load(old.blocks.split(','), id, .95, .98); usePrefs(); A = old.A; B = old.B; res = { ds: old.ds, m: planner.measure(old.ds, A, B || A), direct: { m: { time: d0 } }, chains: [] }; }
+  }
   let tr = null;
   if (m.key) {
     try {

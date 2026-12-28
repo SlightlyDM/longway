@@ -7,10 +7,32 @@ permissions:
 jobs:
   best:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v6
-      - run: node --max-old-space-size=9000 test/bench.js
-        env:
-          TRIPS: "Medina-CampWood,Bandera-Leakey,Kerrville-Leakey,Conroe-Brenham,Woodlands-Navasota,PipeCreek-Woodlands"
-          VARIANTS: "[{n1:'old',f:'test/old_router.js'},{n1:'f1',f:'app/router.js',t:{steps:[[.35,2],[.65,2],[1,2]],loops:[[.5,5],[.75,3],[1,2]]}},{n1:'f2',f:'app/router.js'},{n1:'f3',f:'app/router.js',t:{steps:[[.35,3],[.65,1],[1,1]],loops:[[.5,6],[.75,1],[1,1]],mus:[.8,5],polish:1}}]"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@v5
+        with:
+          path: cache
+          key: trial-raw-1
+      - uses: actions/cache@v5
+        id: site
+        with:
+          path: site/data
+          key: trial-site-${{ hashFiles('build/*.py') }}
+      - run: pip install -q -r build/requirements.txt playwright
+      - name: Build Texas
+        if: steps.site.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p cache
+          [ -f cache/texas.osm.pbf ] || curl -fL --retry 5 --retry-delay 20 -o cache/texas.osm.pbf https://download.geofabrik.de/north-america/us/texas/texas-latest.osm.pbf
+          python build/build_data.py --pbf cache/texas.osm.pbf --out site --region Texas --cache cache --ocean download
+          rm -rf cache/ocean
+      - run: du -sh site/data/* && free -g && cp -r app/. site/ && df -h . | tail -1
+      - run: node --max-old-space-size=9000 test/slider.js "$PWD/site" "Medina@29.8/-99.2-Camp Wood,Bandera@29.7/-99.1-Leakey,Conroe@30.3/-95.5-Brenham,Pipe Creek@29.7/-98.9-The Woodlands,Austin@30.3/-97.7-Llano,The Woodlands,Leakey" || true
+      - run: python -u test/views.py site hills:29.75,-99.55,9.6 hillsclose:29.77,-99.6,12 bigbend:29.27,-103.3,9.6 state:31.2,-99.3,5.6 houston:30.2,-95.6,9.6 enchanted:30.5,-98.82,11.6 bend_night:29.27,-103.3,9.6
+      - run: python -u test/trips.py site tx '[[29.7966,-99.2464],[29.6691,-100.0117],"Camp Wood"]' || true
+      - run: python -u test/trips.py site hou '[[30.1658,-95.4613],[30.388,-96.0878],"Navasota"]' || true
+      - run: python test/pics_to_log.py
