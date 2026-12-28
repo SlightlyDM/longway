@@ -1,10 +1,12 @@
 """Extra data joined onto the roads: terrain, TxDOT road inventory, coastline."""
-import io, json, math, os, time, urllib.parse, urllib.request, zipfile
+import gc, io, json, math, os, time, urllib.parse, urllib.request, zipfile
 from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import get_context
 
 import numpy as np
 from numba import njit
 from PIL import Image
+from scipy import ndimage
 
 UA = {"User-Agent": "longway-data-build/1.0 (personal hobby project)"}
 
@@ -33,10 +35,16 @@ def terrain(lon, lat, z, cache, mode, log):
     tx = ((lon + 180) / 360 * n).astype(np.int64)
     ty = ((0.5 - np.log((1 + s) / (1 - s)) / (4 * math.pi)) * n).astype(np.int64)
     x0, y0, x1, y1 = tx.min(), ty.min(), tx.max(), ty.max()
+    known = np.zeros((y1 - y0 + 1, x1 - x0 + 1), bool)
     if mode == "none":
-        return np.zeros((2, 2), np.int16), float(x0 * 256), float(y0 * 256)
+        return np.zeros((2, 2), np.int16), float(x0 * 256), float(y0 * 256), known
     dem = np.zeros(((y1 - y0 + 1) * 256, (x1 - x0 + 1) * 256), np.int16)
-    want = np.unique(tx * n + ty)
+    known[ty - y0, tx - x0] = True
+    # fill in roadless country too, so the hills on the map have no holes
+    fill = ndimage.binary_fill_holes(ndimage.binary_closing(np.pad(known, 3), np.ones((3, 3)), iterations=2)[3:-3, 3:-3] | known)
+    fy, fx = np.nonzero(fill)
+    known[:] = False
+    want = (fx + x0) * n + fy + y0
     log(f"  {len(want):,} terrain tiles")
     miss = [0]
 
@@ -58,12 +66,106 @@ def terrain(lon, lat, z, cache, mode, log):
         h = a[..., 0] * 256 + a[..., 1] + a[..., 2] / 256 - 32768
         r, c = (y - y0) * 256, (x - x0) * 256
         dem[r:r + 256, c:c + 256] = np.clip(h * 4, -2000, 32000).astype(np.int16)
+        known[y - y0, x - x0] = True
 
     with ThreadPoolExecutor(24) as ex:
         list(ex.map(one, want.tolist()))
     if miss[0]:
         log(f"  WARNING: {miss[0]} terrain tiles missing")
-    return dem, float(x0 * 256), float(y0 * 256)
+    return dem, float(x0 * 256), float(y0 * 256), known
+
+
+def peaks(pois, dem, ox, oy, z):
+    """gives every peak a height and a zoom to appear at: the more it stands above the land around it, the sooner"""
+    out, npx = [], 256.0 * 2 ** z
+    for p in pois:
+        if p[0] != "peak":
+            out.append((*p[:4], 0, 11)); continue
+        s = math.sin(math.radians(p[3]))
+        x, y = int((p[2] + 180) / 360 * npx - ox), int((.5 - math.log((1 + s) / (1 - s)) / (4 * math.pi)) * npx - oy)
+        near = dem[max(0, y - 2):y + 3, max(0, x - 2):x + 3]
+        if near.size == 0 or dem.shape[0] < 8:
+            out.append((*p[:4], p[4], 11)); continue
+        top, wide = float(near.max()) / 4, dem[max(0, y - 60):y + 61:4, max(0, x - 60):x + 61:4]
+        ele = p[4] if p[4] and abs(p[4] - top) < 120 else top        # a height that far off is a typo or in feet
+        up = top - float(np.mean(wide)) / 4
+        out.append((*p[:4], ele, 8 if up > 300 else 9 if up > 140 else 10 if up > 60 else 11))
+    return out
+
+
+# ----------------------------------------------------------- hills on the map
+SHADE = {}
+DARK, LIGHT = 14, 9                                    # steps of shadow and of light
+
+
+def _shade_tile(a):
+    z, x, y = a
+    d, fx, fy, k = SHADE["d"], SHADE["fx"], SHADE["fy"], SHADE["k"]
+    r, c = (y - fy) * 256, (x - fx) * 256
+    P = 4
+    H, Wd = d.shape
+    rr, cc = np.clip(np.arange(r - P, r + 256 + P), 0, H - 1), np.clip(np.arange(c - P, c + 256 + P), 0, Wd - 1)
+    e = ndimage.gaussian_filter(d[np.ix_(rr, cc)].astype(np.float32) / 4, .8)
+    up = 2 ** (SHADE["z"] - z)                         # which of the original squares each spot came from, and did we have it?
+    kr = ((y * 256 + np.arange(-P, 256 + P)) * up + up // 2) // 256 - SHADE["ky"]; kc = ((x * 256 + np.arange(-P, 256 + P)) * up + up // 2) // 256 - SHADE["kx"]
+    inside = ((kr >= 0) & (kr < k.shape[0]))[:, None] & ((kc >= 0) & (kc < k.shape[1]))[None]
+    ok = k[np.ix_(np.clip(kr, 0, k.shape[0] - 1), np.clip(kc, 0, k.shape[1] - 1))] & inside
+    n = 2.0 ** z
+    lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + .5) / n))))
+    px = 40075016.7 / (256 * n) * math.cos(math.radians(lat))
+    zf = 2.3 * 1.3 ** (11 - z)                         # slopes flatten out when you zoom away, so lean on them harder
+    gy, gx = np.gradient(e, px)
+    gx *= zf; gy *= zf
+    s = 0
+    for az, w in ((315, .6), (270, .2), (0, .2)):      # mostly from the northwest, with a little fill
+        t = math.radians(az)
+        s = s + w * (1 + (-gx * math.sin(t) + gy * math.cos(t))) / np.sqrt(1 + gx * gx + gy * gy)
+    s = s[P:-P, P:-P] - 1
+    s = np.where(ndimage.binary_erosion(ok, iterations=3, border_value=1)[P:-P, P:-P], s, 0)
+    v = np.where(s < 0, np.clip((-s - .035) / .62, 0, 1) * DARK, -np.clip((s - .045) / .3, 0, 1) * LIGHT)
+    q = np.round(v).astype(np.int16)
+    if not q.any():
+        return z, x, y, 0
+    im = Image.fromarray(np.where(q >= 0, q, DARK - q).astype(np.uint8), "P")
+    pal = [(16, 32, 26)] * (DARK + 1) + [(255, 255, 250)] * LIGHT
+    im.putpalette([v for p in pal for v in p])
+    alpha = [round(150 * i / DARK) for i in range(DARK + 1)] + [round(150 * (i + 1) / LIGHT) for i in range(LIGHT)]
+    p = f"{SHADE['out']}/shade/{z}/{x}/{y}.png"
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    im.save(p, transparency=bytes(alpha), compress_level=9, bits=8)
+    return z, x, y, os.path.getsize(p)
+
+
+def shade(out, dem, known, ox, oy, DZ, workers, log):
+    """see-through hill shading, drawn ahead of time so the phone only has to show pictures"""
+    lst, size = {}, 0
+    d, fx, fy, k = dem, int(ox) // 256, int(oy) // 256, known
+    for z in range(DZ, 4, -1):
+        SHADE.update(d=d, fx=fx, fy=fy, k=k, kx=int(ox) // 256, ky=int(oy) // 256, z=DZ, out=out)
+        jobs = [(z, fx + i, fy + j) for j in range(d.shape[0] // 256) for i in range(d.shape[1] // 256) if z < DZ or k[j, i]]
+        gc.collect(); gc.freeze()
+        with get_context("fork").Pool(max(1, workers)) as pool:
+            for zz, x, y, sz in pool.imap_unordered(_shade_tile, jobs, chunksize=8):
+                if sz:
+                    lst.setdefault(str(zz), {}).setdefault(str(x), []).append(y); size += sz
+        gc.unfreeze()
+        if z == 5:
+            break
+        # halve it for the next zoom out, lined up with that zoom's tiles
+        t, l = (fy % 2) * 256, (fx % 2) * 256
+        h, w = -(-(d.shape[0] + t) // 512) * 512, -(-(d.shape[1] + l) // 512) * 512
+        half = np.zeros((h // 2, w // 2), np.int16)
+        for r in range(0, h, 512):                     # a strip at a time to keep memory down
+            b = np.zeros((512, w), np.float32)
+            s0, s1 = max(0, r - t), min(d.shape[0], r + 512 - t)
+            if s1 > s0:
+                b[s0 + t - r:s1 + t - r, l:l + d.shape[1]] = d[s0:s1]
+            half[r // 2:r // 2 + 256] = b.reshape(256, 2, w // 2, 2).mean((1, 3)).round().astype(np.int16)
+        d, fx, fy = half, fx // 2, fy // 2
+    for v in lst.values():
+        for q in v.values():
+            q.sort()
+    return lst, size
 
 
 # ---------------------------------------------------------------------- TxDOT

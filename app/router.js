@@ -42,6 +42,8 @@ LW.fun = function (C, H, Q, S, mph, cls, flg, sigKm, w) {
 };
 // what counts as time well spent: nothing below .15, full marks from .6
 const worth = f => clamp((f - .15) / .45, 0, 1);
+// a minute spent driving a road for the second time takes away this many good minutes
+const REP = 2;
 
 /* ---------------------------------------------------------- block decoding */
 LW.decodeBlock = function (u8) {
@@ -68,6 +70,10 @@ LW.decodeBlock = function (u8) {
   b.gx = new Int32Array(tot); b.gy = new Int32Array(tot);
   for (let i = 0; i < tot; i++) b.gx[i] = zz();
   for (let i = 0; i < tot; i++) b.gy[i] = zz();
+  // signs and signals along the way, and a height every 250 m (road data from before December 27 has neither)
+  const nx = h.x || 0; let q = 0; b.xs = new Uint32Array(nx); for (let i = 0; i < nx; i++) b.xs[i] = q += uv();
+  b.xk = by(nx); b.xa = uvs(Uint32Array, nx); b.hc = new Uint8Array(m); b.hz = new Int16Array(h.h || 0);
+  if (h.h) for (let i = 0, k = 0; i < m; i++) { const c = b.hc[i] = Math.min(255, Math.floor(b.len[i] / 250)); let z = b.ele[b.a[i]]; for (let j = 0; j < c; j++) b.hz[k++] = z += zz(); }
   return b;
 };
 
@@ -75,8 +81,9 @@ LW.decodeBlock = function (u8) {
 class Graph {
   // blocks: [{key:'g1/234/421', b: decoded}]
   constructor(blocks) {
-    let N = 0, M = 0, P = 0;
-    for (const { b } of blocks) { N += b.n; M += b.m; P += b.gx.length; }
+    let N = 0, M = 0, P = 0, Z = 0;
+    for (const { b } of blocks) { N += b.n; M += b.m; P += b.gx.length; Z += b.hz.length; }
+    this.ctl = new Map(); this.ho = new Uint32Array(M + 1); this.hz = new Int16Array(Z); let hp = 0;
     this.M = M;
     const lon = new Int32Array(N), lat = new Int32Array(N), ele = new Int16Array(N), nf = new Uint8Array(N);
     let cap = 16; while (cap < N * 2) cap *= 2;
@@ -115,9 +122,11 @@ class Graph {
       for (const k of ['C', 'H', 'Q', 'S', 'sig']) this[k].set(b[k], m);
       this.up.set(b.up, m); this.dn.set(b.dn, m);
       if (b.m) { this.gx.set(b.gx, this.go[m]); this.gy.set(b.gy, this.go[m]); }
+      this.hz.set(b.hz, hp); for (let i = 0; i < b.m; i++) { this.ho[m + i] = hp; hp += b.hc[i]; }
+      for (let i = 0; i < b.xs.length; i++) { const e = m + b.xs[i], c = this.ctl.get(e), v = { kind: b.xk[i] & 15, dir: b.xk[i] >> 4, at: b.xa[i] }; if (c) c.push(v); else this.ctl.set(e, [v]); }
       m += b.m;
     }
-    this.go[M] = g;
+    this.go[M] = g; this.ho[M] = hp;
     this.N = n; this.lon = lon.subarray(0, n); this.lat = lat.subarray(0, n); this.ele = ele; this.nf = nf;
     // outgoing (tail -> directed segment); incoming is the same list with the direction bit flipped
     const D = 2 * M, off = this.off = new Int32Array(n + 1), adj = this.adj = new Int32Array(D);
@@ -170,6 +179,12 @@ class Graph {
       acc += s; px = x; py = y;
     }
     return 0;
+  }
+  // heights in the order you'd drive it: [share of the way along, meters]
+  heights(d) {
+    const e = d >> 1, a = this.ho[e], k = this.ho[e + 1] - a, o = [[0, this.ele[this.tail(d)]]];
+    for (let j = 0; j < k; j++) o.push([(j + 1) / (k + 1), this.hz[d & 1 ? a + k - 1 - j : a + j]]);
+    o.push([1, this.ele[this.head(d)]]); return o;
   }
   // stable id for a segment that survives a data rebuild; used for ratings
   key(e) {
@@ -353,11 +368,11 @@ class Planner {
       if (seen.has(e)) { rep += x; dull += x; } else { const v = worth(f[e]); fun += x * v; dull += x * (1 - v); seen.add(e); }
       if (i) { const c = this.turn(ds[i - 1], ds[i]); time += c === INF ? 60 : c; }
     }
-    return { time, fun, dull, rep, J: fun - .06 * dull - 1.15 * rep - bad };
+    return { time, fun, dull, rep, J: fun - .06 * dull - REP * rep - bad + .1 * Math.min(time, this.fill || 0) };
   }
 
   /* strings together neighboring high-scoring segments into stretches worth a detour */
-  chains(mask, budget, dim) {
+  chains(mask, budget, dim, some) {
     const g = this.g, f = this.f, T = this.T, M = g.M;
     const vals = [];
     let tot = 0;
@@ -402,24 +417,30 @@ class Planner {
       if (ds.every(d => !(g.flg[d >> 1] & F.ONEWAY))) out.push({ ds: ds.map(d => d ^ 1).reverse(), t, v, l });
     }
     out.sort((a, b) => b.v - a.v);
-    return out.slice(0, 900);
+    return out.slice(0, some ? 450 : 900);
   }
 
   /* ---- main entry. A, B are snap() results; B null means a loop. extra in seconds
      (for a loop it is the whole trip length). */
   plan(A, B, extra, o = {}) {
-    let r = this.plan_(A, B, extra, o);
-    // plenty of time left over can mean the search painted itself into a corner; a tighter plan is sometimes better
-    if (r && extra > 1500 && r.m.time - (B && r.direct ? r.direct.m.time : 0) < extra * .7) {
-      const q = this.plan_(A, B, extra * .55, { ...o, progress: null }); if (q && q.m.J > r.m.J + 20) { r = q; r.extra = extra; }
-    }
-    return r;
+    let best = null; const prog = o.progress || (() => {}), T = LW.TUNE;
+    // A bigger allowance changes which stretches the search tries first, and that alone can land it on a worse trip.
+    // So plan a shorter one first, then see whether adding to it beats starting over with the full allowance.
+    const steps = B ? (extra > 900 ? T.steps : [[1, 2]]) : T.loops, share = { extra }, t0 = Date.now();
+    this.fill = B ? 0 : extra * .9;                                   // on a loop, using the time you asked for is worth a little too
+    steps.forEach(([k, starts], i) => {
+      const r = this.plan_(A, B, extra * k, { ...o, share, starts, until: t0 + T.patience, from: best, progress: f => prog((i + f) / steps.length) });
+      if (r && (!best || r.m.J >= best.m.J)) best = r;
+    });
+    if (best) { if (best.polish) { const c = best.polish(); best.ds = c.ds; best.m = c.m; } best.extra = extra; }
+    return best;
   }
   plan_(A, B, extra, o = {}) {
     const loop = !B; if (loop) B = A;
     const tk = 1, W0 = this.weights(0), g = this.g, prog = o.progress || (() => {});
-    let direct = null, T0 = 0;
-    if (!loop) {
+    const share = o.share || {};
+    let direct = share.direct || null, T0 = 0;
+    if (!loop && !direct) {
       if (A.e === B.e) {
         const d = B.r >= A.r ? 2 * A.e : 2 * A.e + 1;
         if (this.ok(d)) direct = [d];
@@ -428,15 +449,18 @@ class Planner {
       const p = this.bestEnd(F0, B, W0);
       if (p && (!direct || p.cost < this.measure(direct, A, B).time)) direct = p.ds;
       if (!direct) return null;
-      T0 = this.measure(direct, A, B).time;
+      share.direct = direct;
     }
+    if (!loop) T0 = this.measure(direct, A, B).time;
     const base = { ds: direct, m: direct && this.measure(direct, A, B) };
     if (extra <= 30 && !loop) return { ds: direct, m: base.m, direct: base, extra: 0, chains: [] };
     prog(.2);
     const Tmax = loop ? extra * 1.04 : T0 + extra * 1.02;
     // everything that can be reached and still make it on time
-    const TF = this.tree(this.startSeeds(A, W0, tk), W0, false, { turnK: tk, maxTime: Tmax });
-    const TB = this.tree(this.endSeeds(B, W0), W0, true, { turnK: tk, maxTime: Tmax });
+    // (searched once at the full allowance, which covers the shorter steps too)
+    const far = Math.max(Tmax, share.extra ? (loop ? share.extra * 1.04 : T0 + share.extra * 1.02) : 0);
+    const TF = share.TF = share.TF || this.tree(this.startSeeds(A, W0, tk), W0, false, { turnK: tk, maxTime: far });
+    const TB = share.TB = share.TB || this.tree(this.endSeeds(B, W0), W0, true, { turnK: tk, maxTime: far });
     const mask = new Uint8Array(g.M); let reach = 0;
     for (let e = 0; e < g.M; e++) {
       const x = Math.min(TF.tm[2 * e] + TB.tm[2 * e] || INF, TF.tm[2 * e + 1] + TB.tm[2 * e + 1] || INF);
@@ -459,17 +483,26 @@ class Planner {
       if (!W) { W = this.weights(1, dim); Fm = this.tree(this.startSeeds(A, W, tk), W, false, { turnK: tk, maxTime: Tmax, mask }); }
     } else { W = this.weights(3, dim); Fm = this.tree(this.startSeeds(A, W, tk), W, false, { turnK: tk, maxTime: Tmax, mask }); }
     const Bm = this.tree(this.endSeeds(B, W), W, true, { turnK: tk, maxTime: Tmax, mask });
-    const pool = this.chains(mask, loop ? extra : extra + T0 * .3, dim);
+    const room = loop ? extra : extra + T0 * .3, pool = this.chains(mask, room, dim);
+    for (const k of LW.TUNE.cuts) pool.push(...this.chains(mask, room * k, dim, true));      // the same roads in shorter pieces, for tighter fits
     prog(.55);
     // Threading in stretches one at a time depends on which goes in first, so try a few openers and keep the best trip.
-    const base0 = best, openers = [], starts = loop ? 3 : g.M < 160000 ? 2 : 1; let champ = null;
-    const grow = () => {
+    // Alternating between a wide look and a short one finds different kinds of trips: one big far road, or several near ones.
+    let tries = 0; const base0 = best, openers = [], starts = o.starts || 1; let champ = null;
+    // searches into the start of a stretch, and out of its end
+    const into = (d, lim) => this.tree([{ d, cost: W[d >> 1], time: this.T[d >> 1], fun: this.T[d >> 1] * worth(this.f[d >> 1]) }], W, true, { turnK: tk, maxTime: Math.min(Tmax, lim), mask });
+    const outOf = (d, lim) => this.tree([{ d, cost: W[d >> 1], time: this.T[d >> 1], fun: this.T[d >> 1] * worth(this.f[d >> 1]) }], W, false, { turnK: tk, maxTime: Math.min(Tmax, lim), mask });
+    const grow = from => {
     let best = base0;
     // the trip as a list of legs; each leg knows the searches out of its start and into its end
     let legs = [{ F: Fm, B: Bm, ds: best ? best.ds : null, first: true, last: true }];
     let cur = best, inserted = [];
+    if (from) {
+      const rm = Tmax - from.m.time + 1800; cur = { ds: from.ds, m: from.m }; inserted = from.chains.slice();
+      legs = from.legs.map((l, i, L) => ({ ...l, F: i ? outOf(L[i - 1].chain[L[i - 1].chain.length - 1], this.legTime(l).t + rm) : Fm, B: l.chain ? into(l.chain[0], this.legTime(l).t + rm) : Bm }));
+    }
     const join = ls => { const out = []; for (const l of ls) { if (l.ds) out.push(...l.ds); if (l.chain) out.push(...l.chain); } return out; };
-    for (let round = 0; round < 7; round++) {
+    for (let round = from ? 1 : 0; round < 7 && legs.length < 9; round++) {
       const cand = [], have = new Set(cur ? cur.ds.map(d => d >> 1) : []);
       const curT = cur ? cur.m.time : 0, room = Tmax - curT;
       if (room < 60) break;
@@ -494,8 +527,11 @@ class Planner {
       });
       if (!cand.length) break;
       cand.sort((a, b) => b.s - a.s);
-      let pick = null; const evals = [];
-      for (const { li, c } of cand.slice(0, loop && round === 0 ? 40 : 14)) {
+      let pick = null, left = round ? LW.TUNE.evals : LW.TUNE.first[tries++ % LW.TUNE.first.length]; const evals = [], spot = new Map();
+      for (const { li, c } of cand) {
+        // the top of the list is often one far road cut a dozen ways, so only a few from any one place
+        const mid = g.head(c.ds[c.ds.length >> 1]), at = Math.round(g.lat[mid] / 8e4) * 1e4 + Math.round(g.lon[mid] / 9e4), had = spot.get(at) || 0;
+        if (had >= LW.TUNE.same) continue; spot.set(at, had + 1); if (left-- <= 0) break;
         const leg = legs[li], c0 = c.ds[0], ck = c.ds[c.ds.length - 1];
         const p1 = this.path(leg.F, c0); p1.pop(); const p2 = this.path(leg.B, ck); p2.shift();
         if (!leg.first) p1.shift(); if (!leg.last) p2.pop();
@@ -511,9 +547,8 @@ class Planner {
       if (!pick || (cur && pick.m.J <= cur.m.J + 20)) break;
       const c = pick.c, c0 = c.ds[0], ck = c.ds[c.ds.length - 1];
       legs = pick.nl; cur = { ds: pick.ds, m: pick.m }; inserted.push(c);
-      const e0 = c0 >> 1, ek = ck >> 1, rm = Tmax - cur.m.time + 1800;
-      legs[pick.li].B = this.tree([{ d: c0, cost: W[e0], time: this.T[e0], fun: this.T[e0] * worth(this.f[e0]) }], W, true, { turnK: tk, maxTime: Math.min(Tmax, this.legTime(legs[pick.li]).t + rm), mask });
-      legs[pick.li + 1].F = this.tree([{ d: ck, cost: W[ek], time: this.T[ek], fun: this.T[ek] * worth(this.f[ek]) }], W, false, { turnK: tk, maxTime: Math.min(Tmax, this.legTime(legs[pick.li + 1]).t + rm), mask });
+      const rm = Tmax - cur.m.time + 1800;
+      legs[pick.li].B = into(c0, this.legTime(legs[pick.li]).t + rm); legs[pick.li + 1].F = outOf(ck, this.legTime(legs[pick.li + 1]).t + rm);
     }
     if (!cur) return null;
     // tidy up: if two legs share a road, look for a different way for one of them
@@ -532,12 +567,33 @@ class Planner {
       const ds = join(nl), m = this.measure(ds, A, B);
       if (m.time <= Tmax && m.J > cur.m.J) { cur = { ds, m }; legs = nl; }
     }
-    return { cur, inserted };
+    return { cur, inserted, legs, polish: () => {
+      const base = LW.TUNE.mus.map(k => this.weights(k, dim));
+      // polish: with everything else settled, is there a better way between two of the good stretches?
+      for (let pass = 0; pass < LW.TUNE.polish; pass++) {
+        let gained = false;
+        for (let i = 0; i < legs.length && legs.length > 1; i++) {
+          if (!legs[i].ds) continue; const others = new Set(); legs.forEach((l, j) => { if (j !== i && l.ds) for (const d of l.ds) others.add(d >> 1); if (l.chain) for (const d of l.chain) others.add(d >> 1); });
+          const pv = i ? legs[i - 1].chain : null, nx = legs[i].chain; let top = null;
+          for (const w of base) {
+            const W2 = w.slice(); for (const e of others) W2[e] *= 6;
+            const seeds = pv ? [{ d: pv[pv.length - 1], cost: 0, time: 0 }] : this.startSeeds(A, W2, tk), stop = nx ? [nx[0]] : this.endSeeds(B, W2).map(s => s.d);
+            const tr = this.tree(seeds, W2, false, { turnK: tk, maxTime: this.legTime(legs[i]).t + Math.max(300, Tmax - cur.m.time), mask, stop });
+            let p; if (nx) { if (!(tr.cost[nx[0]] < INF)) continue; p = this.path(tr, nx[0]); p.pop(); } else { const b = this.bestEnd(tr, B, W2); if (!b) continue; p = b.ds; }
+            if (pv) p.shift(); const nl = legs.slice(); nl[i] = { ...legs[i], ds: p };
+            const ds = join(nl), m = this.measure(ds, A, B); if (m.time <= Tmax && m.J > (top ? top.m.J : cur.m.J + 5)) top = { ds, m, nl };
+          }
+          if (top) { cur = { ds: top.ds, m: top.m }; legs = top.nl; gained = true; }
+        }
+        if (!gained) break;
+      }
+      return cur; } };
     };
-    for (let k = 0; k < starts; k++) { const n = openers.length, t = grow(); if (t && (!champ || t.cur.m.J > champ.cur.m.J)) champ = t; prog(.6 + .35 * (k + 1) / starts); if (openers.length === n) break; }
+    if (o.from && o.from.legs && o.from.legs.length > 1) { const t = grow(o.from); if (t) champ = t; }
+    for (let k = 0; k < starts && !(champ && o.until && Date.now() > o.until); k++) { const n = openers.length, t = grow(); if (t && (!champ || t.cur.m.J > champ.cur.m.J)) champ = t; prog(.6 + .35 * (k + 1) / starts); if (openers.length === n) break; }
     if (!champ) return null;
     prog(.96);
-    return { ds: champ.cur.ds, m: champ.cur.m, direct: base, extra, chains: champ.inserted, reach };
+    return { ds: champ.cur.ds, m: champ.cur.m, direct: base, extra, chains: champ.inserted, legs: champ.legs, reach, polish: champ.polish };
   }
   lean(ds, A, toward) {
     const g = this.g; let x = 0, y = 0;
@@ -613,15 +669,58 @@ class Planner {
       up += (d & 1 ? g.dn[e] : g.up[e]) * Math.min(1, L / full);
       segs.push({ e, d, a, b, f: Math.round(f[e] * 100) / 100, mph: g.mph[e], posted: !!(g.flg[e] & F.POSTED), cls: g.cls[e] });
     });
-    const ele = ds.map((d, i) => [cum[off[i]], g.ele[g.tail(d)]]); ele.push([cum[n - 1], g.ele[g.head(ds[ds.length - 1])]]);
+    const ele = [];
+    ds.forEach((d, i) => {
+      const s0 = i ? 0 : d & 1 ? 1 - A.r : A.r, s1 = i < ds.length - 1 ? 1 : d & 1 ? 1 - B.r : B.r, h = g.heights(d), c0 = cum[off[i]], L = cum[Math.max(off[i], off[i + 1])] - c0;
+      const at = f => { let j = 1; while (j < h.length - 1 && h[j][0] < f) j++; const w = h[j][0] - h[j - 1][0]; return h[j - 1][1] + (w ? (f - h[j - 1][0]) / w : 0) * (h[j][1] - h[j - 1][1]); };
+      ele.push([c0, at(s0)]); for (const [f, z] of h) if (f > s0 && f < s1) ele.push([c0 + L * (f - s0) / (s1 - s0), z]); if (i === ds.length - 1) ele.push([c0 + L, at(s1)]);
+    });
     const route = {
       xy: Float64Array.from(xy), cum, tcum, ds: Int32Array.from(ds), segs, meters: cum[n - 1], seconds: t,
       directSeconds: res.direct && res.direct.m ? res.direct.m.time : null, funMeters: funM, funSeconds: funS, climb: up, gravel, unknownSurface: unk, toll,
       best: [...byName.values()].filter(q => q.m > 1200).sort((a, b) => b.f - a.f).slice(0, 5), ele,
     };
     route.steps = this.steps(ds, off, cum, B);
-    route.bends = bends(route, route.steps);
+    route.bends = bends(route, route.steps); route.stops = this.stops(ds, off, cum, A, B); route.score = res.m ? res.m.J : 0; if (g.hz.length) route.climb = LW.climb(ele.map(e => e[1]));
     return route;
+  }
+
+  /* What could make you slow or stop: mapped lights, signs, rail crossings and cattle guards, plus junctions where your
+     road runs into a bigger one with nothing mapped. Those are marked 'likely', since most of them do have a stop sign. */
+  stops(ds, off, cum, A, B) {
+    const g = this.g, KIND = ['', 'signal', 'stop', 'yield', 'rail', 'cattle', 'allway'], out = [], Z = ds.length;
+    const add = (at, kind, road) => { if (at > 15) out.push({ at, kind, road: road || '' }); };
+    const name = d => { const l = this.label(d >> 1); return l.ref || l.name || ''; };
+    for (let i = 0; i < Z; i++) {
+      const d = ds[i], e = d >> 1, full = g.len[e] || 1, c0 = cum[off[i]], L = cum[Math.max(off[i], off[i + 1])] - c0;
+      const s0 = i ? 0 : (d & 1 ? 1 - A.r : A.r), s1 = i < Z - 1 ? 1 : d & 1 ? 1 - B.r : B.r;
+      for (const c of g.ctl.get(e) || []) {
+        if (!(c.dir & (d & 1 ? 2 : 1))) continue; const f = Math.min(1, (d & 1 ? full - c.at : c.at) / full); if (f < s0 || f > s1) continue;
+        add(c0 + L * (f - s0) / Math.max(1e-6, s1 - s0), KIND[c.kind]);
+      }
+      if (i === Z - 1) break;
+      const q = ds[i + 1], n = g.head(d), nf = g.nf[n], at = c0 + L; if ((d ^ q) === 1 || g.cls[e] === FERRY) continue;
+      if (nf & 1) add(at, 'signal'); if (nf & 8) add(at, 'rail'); if (nf & 16) add(at, 'cattle');
+      if (g.deg(n) < 3 || (nf & 1) || ((g.flg[e] | g.flg[q >> 1]) & (F.LINK | F.ROUNDABOUT)) || g.cls[e] <= 1) continue;
+      // who has to give way here? the smaller road, or the one that ends
+      const c1 = g.cls[e], back = d ^ 1; let big = 99, bigs = [], ahead = false, cross = 99; const dir = g.arrive(d);
+      for (let k = g.off[n]; k < g.off[n + 1]; k++) {
+        const z = g.adj[k]; if (z === back || (g.flg[z >> 1] & (F.LINK | F.ROUNDABOUT)) || g.cls[z >> 1] === FERRY) continue; const c = g.cls[z >> 1];
+        if (Math.abs(norm(g.hs[z] - dir)) < 40 && c <= c1) ahead = true; else if (c < cross) cross = c;
+        if (c < big) { big = c; bigs = [z]; } else if (c === big) bigs.push(z);
+      }
+      const through = bigs.length >= 2 && bigs.some((x, j) => bigs.some((y, k) => k > j && Math.abs(Math.abs(norm(g.hs[x] - g.hs[y])) - 180) < 45)), minor = through && (big < c1 || (big === c1 && !ahead));
+      if (nf & 4) add(at, 'allway'); else if ((nf & 2) && (minor || !ahead)) add(at, 'stop', minor ? name(bigs[0]) : ''); else if ((nf & 2) && cross <= c1) add(at, 'likely'); else if ((nf & 32) && minor) add(at, 'yield');
+      else if (minor && big <= 4 && g.mph[e] >= 40) add(at, 'likely', name(bigs[0]));
+    }
+    out.sort((a, b) => a.at - b.at);
+    // one warning per place: a junction can have several poles, and a light beats a sign beats a guess
+    const rank = { signal: 0, allway: 1, stop: 1, rail: 1, yield: 2, cattle: 3, likely: 4 }, keep = [];
+    for (const o of out) {
+      const p = keep[keep.length - 1], same = p && o.at - p.at < (o.kind === 'likely' || p.kind === 'likely' ? 130 : p.kind === o.kind ? 70 : 35) && !((o.kind === 'rail' || p.kind === 'rail') && o.kind !== p.kind);
+      if (!same) { keep.push(o); continue; } if (rank[o.kind] < rank[p.kind]) { o.at = p.kind === 'likely' ? o.at : p.at; keep[keep.length - 1] = o; } else if (!p.road) p.road = o.road;
+    }
+    return keep;
   }
 
   steps(ds, off, cum, B) {
@@ -698,6 +797,70 @@ class Planner {
 }
 LW.Planner = Planner;
 
+/* Which roads did a track follow? x, y are its points, D the distance to each. Weighs how close and how well lined up
+   each road is against how neatly one road leads into the next, over the whole track at once. */
+LW.trace = function (g, x, y, D) {
+  const n = x.length, KY = 110574, K = Math.cos(y[0] * RAD) * 111320, CELL = 160, cell = (X, Y) => Math.floor(X * K / CELL) * 4194304 + Math.floor(Y * KY / CELL);
+  const near = new Map(); for (let i = 0; i < n; i++) { const c = cell(x[i], y[i]); if (!near.has(c)) near.set(c, []); }
+  const line = new Map();
+  for (let e = 0; e < g.M; e++) {
+    if (g.cls[e] === FERRY) continue; let c = null, last = null; const lo = Math.min(g.lon[g.a[e]], g.lon[g.b[e]]) / 1e6;
+    if (lo * K > Math.max(x[0], x[n - 1]) * K + 9e5) continue;
+    c = g.coords(e); const seen = new Set();
+    for (let i = 0; i < c.length - 2; i += 2) {
+      const L = Math.hypot((c[i + 2] - c[i]) * K, (c[i + 3] - c[i + 1]) * KY), m = Math.max(1, Math.ceil(L / 80));
+      for (let k = 0; k <= m; k++) { const X = c[i] + (c[i + 2] - c[i]) * k / m, Y = c[i + 1] + (c[i + 3] - c[i + 1]) * k / m; for (let dx = -45; dx <= 45; dx += 45) for (let dy = -45; dy <= 45; dy += 45) { const q = cell(X + dx / K, Y + dy / KY); if (q === last && !dx && !dy) continue; if (near.has(q) && !seen.has(q)) { seen.add(q); near.get(q).push(e); } } }
+    }
+    if (seen.size) line.set(e, c);
+  }
+  const head = i => { let a = i, b = i; while (a > 0 && D[i] - D[a] < 14) a--; while (b < n - 1 && D[b] - D[i] < 14) b++; return bearing(y[a], x[a], y[b], x[b]); };
+  const cand = i => {
+    const o = [], h = head(i);
+    for (const e of near.get(cell(x[i], y[i]))) {
+      const c = line.get(e); let best = 1e9, at = 0, acc = 0, hd = 0;
+      for (let k = 0; k < c.length - 2; k += 2) { const ax = (c[k] - x[i]) * K, ay = (c[k + 1] - y[i]) * KY, ux = (c[k + 2] - c[k]) * K, uy = (c[k + 3] - c[k + 1]) * KY, l2 = ux * ux + uy * uy, t = l2 ? clamp(-(ax * ux + ay * uy) / l2, 0, 1) : 0, d = Math.hypot(ax + ux * t, ay + uy * t), L = Math.sqrt(l2); if (d < best) { best = d; at = acc + L * t; hd = Math.atan2(ux, uy) / RAD; } acc += L; }
+      if (best > 38) continue; const off = Math.abs(norm(hd - h)), back = off > 90, a = back ? 180 - off : off, wrong = back && (g.flg[e] & F.ONEWAY);
+      o.push({ d: 2 * e + (back ? 1 : 0), r: acc ? clamp((back ? acc - at : at) / acc, 0, 1) : 0, c: (best / 9) ** 2 * .5 + (a > 25 ? (a - 25) / 14 : 0) + (wrong ? 5 : 0) + (g.cls[e] >= 6 ? .2 : 0) });
+    }
+    o.sort((p, q) => p.c - q.c); return o.slice(0, 7);
+  };
+  // short hops from the end of one road to the start of another
+  const hop = (d, q, room) => {
+    const t = g.tail(q); let s = g.head(d); if (s === t) return []; let front = [[s, [], 0]]; const seen = new Set([s]);
+    for (let k = 0; k < 5; k++) { const next = []; for (const [p, via, L] of front) for (let i = g.off[p]; i < g.off[p + 1]; i++) { const z = g.adj[i], h = g.head(z), l = L + g.len[z >> 1]; if (l > room || seen.has(h) || (z & 1 && g.flg[z >> 1] & F.ONEWAY)) continue; if (h === t) return [...via, z]; seen.add(h); next.push([h, [...via, z], l]); } front = next; if (!front.length) break; }
+    return null;
+  };
+  let prev = [], cost = []; const back = [];
+  for (let i = 0; i < n; i++) {
+    const c = cand(i), nc = [], bk = []; if (!c.length) { back.push({ c: [], bk: [] }); continue; }
+    const step = prev.i === undefined ? 0 : D[i] - D[prev.i], known = new Map();
+    for (const q of c) {
+      let b = 0, from = -1, via = null;
+      if (prev.length) { b = 1e9; prev.forEach((p, j) => {
+        let t = 0, v = null;
+        if (p.d === q.d) t = q.r < p.r - .02 ? .8 : 0; else if (p.d === (q.d ^ 1)) t = 5;
+        else { const k = p.d * 4294967 + q.d; if (!known.has(k)) known.set(k, hop(p.d, q.d, step * 1.5 + 60)); v = known.get(k); t = v === null ? 7 : .25 + .5 * v.length; }
+        if (cost[j] + t < b) { b = cost[j] + t; from = j; via = v; }
+      }); }
+      nc.push(b + q.c); bk.push([from, via]);
+    }
+    back.push({ c, bk, p: prev.i === undefined ? -1 : prev.i }); prev = c; prev.i = i; cost = nc;
+  }
+  // walk back along the best chain
+  const pick = new Array(n).fill(null); if (prev.length) { let i = prev.i, j = cost.indexOf(Math.min(...cost)); while (i >= 0 && j >= 0) { const s = back[i]; pick[i] = { ...s.c[j], via: s.bk[j][1] || [] }; j = s.bk[j][0]; i = s.p; } }
+  const Z = new Float32Array(n).fill(NaN), hs = new Map(), parts = [];
+  for (let i = 0; i < n; i++) {
+    const p = pick[i], d = p ? p.d : -1; let q = parts[parts.length - 1];
+    if (p) { let h = hs.get(d); if (!h) hs.set(d, h = g.heights(d)); let k = 1; while (k < h.length - 1 && h[k][0] < p.r) k++; const w = h[k][0] - h[k - 1][0]; Z[i] = h[k - 1][1] + (w ? (p.r - h[k - 1][0]) / w : 0) * (h[k][1] - h[k - 1][1]); }
+    if (!q || q.d !== d) { if (q) { q.b = (D[i] + D[i - 1]) / 2; q.j = i; } parts.push(q = { d, a: q ? q.b : 0, b: 0, i: q ? i - 1 : 0, j: 0, via: p ? p.via : [] }); }
+  }
+  const z = parts[parts.length - 1]; z.b = D[n - 1]; z.j = n - 1;
+  let a = -1; for (let i = 0; i <= n; i++) if (i === n || !Number.isNaN(Z[i])) { for (let k = a + 1; k < i; k++) Z[k] = a < 0 ? (i < n ? Z[i] : 0) : i === n ? Z[a] : Z[a] + (Z[i] - Z[a]) * (k - a) / (i - a); a = i; }
+  return { parts, Z };
+};
+// [share of the allowance, how many different first picks to try]; patience is in ms, for slower phones
+LW.TUNE = { steps: [[.35, 2], [.65, 2], [1, 2]], loops: [[.5, 2], [.75, 2], [1, 4]], patience: 9000, polish: 2, mus: [.6, 2, 6], evals: 120, first: [180, 40, 90, 20], same: 4, cuts: [.4, .15] };
+
 function rivalSide(P, n, d1, d2) {
   const g = P.g, me = norm(g.hs[d2] - g.arrive(d1)); let l = 0, r = 0;
   for (let q = g.off[n]; q < g.off[n + 1]; q++) {
@@ -719,7 +882,9 @@ function slice(c, a, b) {
 }
 
 /* bends you would have to slow well down for, for the curve-ahead sign */
-function bends(rt, steps) {
+// total climbing, ignoring wiggles too small to feel (4 m)
+LW.climb = z => { let up = 0, ref = z[0]; for (const v of z) if (v > ref) { up += v - ref; ref = v; } else if (v < ref - 4) ref = v; return up; };
+const bends = LW.bends = function (rt, steps) {
   const { xy, cum, segs } = rt, out = [], n = cum.length, D = cum[n - 1], ds = 12, m = Math.floor(D / ds);
   if (m < 10) return out;
   const X = new Float64Array(m + 1), Y = new Float64Array(m + 1); let j = 1;
@@ -738,5 +903,5 @@ function bends(rt, steps) {
   if (run) out.push(run);
   return out.filter(b => { while (st < steps.length - 1 && steps[st].at < b.at - 60) st++; return b.turn > .5 && !steps.some(s => !s.soft && Math.abs(s.at - b.at) < 60); })
     .map(b => ({ at: b.at, end: b.end, side: b.sg < 0 ? 'left' : 'right', hairpin: b.turn > 2.1 }));
-}
+};
 })(typeof self !== 'undefined' ? self : globalThis);

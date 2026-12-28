@@ -94,9 +94,21 @@ class Nav {
     const sg = r.segs[this.segAt(this.pos)];
     let bend = null;
     if (r.bends && v > 6) { const w = Math.max(90, v * 8); for (const b of r.bends) if (b.at > this.pos - 5 && b.at - this.pos < w) { bend = b; break; } }
-    return { offRoute, wobble: this.off > 0, pos: this.pos, to, step: st, then: after && after.at - st.at < 400 && after.type !== 'arrive' ? after : null, left, timeLeft: tl * this.scale, say, seg: sg, bend, done: this.done, snap: this.off ? null : this.snap, speed: v };
+    // the next thing that could stop you
+    let stop = null; const o = this.o.signs === false || offRoute || this.done ? [] : r.stops || [];
+    if (this.k === undefined || this.k0 > this.pos) this.k = 0; this.k0 = this.pos; while (this.k < o.length && o[this.k].at < this.pos - 8) this.k++;
+    if (o[this.k]) {
+      const s = o[this.k], far = s.at - this.pos; if (far < Math.max(200, v * 17)) stop = { ...s, to: Math.max(0, far) };
+      if (v > 13 && !this.off && far < Math.max(140, v * 11) && far > 30 && s.kind !== 'signal' && !this.said.has('s' + this.k)) {
+        this.said.add('s' + this.k); const turn = Math.abs(st.at - s.at) < 60 && !st.soft && st.type !== 'arrive', w = { stop: 'Stop sign', allway: 'Stop sign', yield: 'Yield', rail: 'Railroad crossing', cattle: 'Cattle guard', likely: 'Likely stop' }[s.kind];
+        say.push(LW.speakable(turn && s.kind !== 'rail' && s.kind !== 'cattle' ? `${w} at the turn` : `${w} ahead${s.kind === 'likely' && s.road ? ', at ' + s.road : ''}`));
+      }
+    }
+    return { stop, offRoute, wobble: this.off > 0, pos: this.pos, to, step: st, then: after && after.at - st.at < 400 && after.type !== 'arrive' ? after : null, left, timeLeft: tl * this.scale, say, seg: sg, bend, done: this.done, snap: this.off ? null : this.snap, speed: v };
   }
 }
+// height at a point on the trip
+LW.eleAt = (r, m) => { const e = r.ele; let a = 0, b = e.length - 1; while (a < b - 1) { const k = a + b >> 1; if (e[k][0] <= m) a = k; else b = k; } const w = e[b][0] - e[a][0]; return e[a][1] + (w > 0 ? Math.min(1, Math.max(0, (m - e[a][0]) / w)) : 0) * (e[b][1] - e[a][1]); };
 const low = s => s[0].toLowerCase() + s.slice(1);
 LW.Nav = Nav;
 })(typeof self !== 'undefined' ? self : globalThis);

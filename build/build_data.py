@@ -54,6 +54,7 @@ DEF_AADT = np.array([[40000, 120000], [14000, 45000], [6000, 25000],
                      [100, 400], [100, 100]], np.float32)
 F_ONEWAY, F_LINK, F_TOLL, F_ROUNDABOUT, F_UNPAVED, F_SURFUNK, F_URBAN, F_COUNT, F_FORD, F_BRIDGE, F_POSTED, F_FRONT = (
     1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+K_SIGNAL, K_STOP, K_YIELD, K_RAIL, K_CATTLE, K_ALLWAY = 1, 2, 3, 4, 5, 6
 FRONTAGE = re.compile(r"\b(frontage|feeder|service|access)\s+(road|rd)\b", re.I)
 
 UNPAVED = {"unpaved", "gravel", "dirt", "ground", "earth", "sand", "fine_gravel",
@@ -171,17 +172,18 @@ def read_ways(path, kmh):
 
 
 def read_points_and_rules(path):
-    """signals, stop signs, towns, fuel, viewpoints and turn restrictions"""
-    signals, stops, places, pois, rules = [], [], [], [], []
-    flt = osmium.filter.KeyFilter("highway", "place", "amenity", "tourism", "restriction", "natural")
+    """signals, signs, crossings, towns, fuel, viewpoints, peaks and turn restrictions"""
+    ctl, places, pois, rules = [], [], [], []           # ctl: node id, kind, direction (1 with the way, 2 against, 0 not said)
+    flt = osmium.filter.KeyFilter("highway", "place", "amenity", "tourism", "restriction", "natural", "railway", "barrier")
     for o in osmium.FileProcessor(path, osmium.osm.NODE | osmium.osm.RELATION).with_filter(flt):
         t = o.tags
         if o.is_node():
             hw = t.get("highway")
-            if hw == "traffic_signals":
-                signals.append(o.id)
-            elif hw in ("stop", "give_way"):
-                stops.append(o.id)
+            kind = (K_SIGNAL if hw == "traffic_signals" else (K_ALLWAY if t.get("stop") == "all" else K_STOP) if hw == "stop" else K_YIELD if hw == "give_way"
+                    else K_RAIL if t.get("railway") == "level_crossing" else K_CATTLE if t.get("barrier") == "cattle_grid" else 0)
+            if kind:
+                d = t.get("traffic_signals:direction") or t.get("direction") or ""
+                ctl.append((o.id, kind, 1 if d == "forward" else 2 if d == "backward" else 0))
             pl = t.get("place")
             nm = t.get("name")
             if pl in ("city", "town", "village", "hamlet", "suburb", "neighbourhood", "locality") and nm:
@@ -195,7 +197,8 @@ def read_points_and_rules(path):
             elif t.get("tourism") == "viewpoint":
                 pois.append(("view", nm or "Viewpoint", o.location.lon, o.location.lat))
             elif t.get("natural") in ("peak", "saddle") and nm:
-                pois.append(("peak", nm, o.location.lon, o.location.lat))
+                m = re.match(r"\s*(\d+(?:\.\d+)?)\s*(ft|')?", t.get("ele") or "")
+                pois.append(("peak", nm, o.location.lon, o.location.lat, float(m.group(1)) * (.3048 if m.group(2) else 1) if m else 0))
         elif o.is_relation() and t.get("type") == "restriction":
             r = t.get("restriction") or t.get("restriction:motorcar")
             if not r or "motorcar" in (t.get("except") or ""):
@@ -207,7 +210,7 @@ def read_points_and_rules(path):
                 elif m.role == "via" and m.type == "n": v = m.ref
             if a and b and v:
                 rules.append((a, v, b, 1 if r.startswith("only") else 0))
-    return signals, stops, places, pois, rules
+    return ctl, places, pois, rules
 
 
 GREEN_NAT = {"wood", "scrub", "heath", "wetland", "cliff"}
@@ -528,8 +531,12 @@ def main():
     nw = len(W.id)
     log(f"  {nw:,} roads, {len(W.x):,} points")
     log("reading signals, towns, fuel stops, turn rules")
-    signals, stops, places, pois, rules = read_points_and_rules(A.pbf)
-    log(f"  {len(signals):,} signals, {len(places):,} places, {len(pois):,} stops of interest, {len(rules):,} turn rules")
+    ctl, places, pois, rules = read_points_and_rules(A.pbf)
+    ctl.sort()
+    c_id, c_kind, c_dir = (np.array([c[i] for c in ctl], np.int64) for i in range(3))
+    signals, stops = c_id[c_kind == K_SIGNAL], c_id[np.isin(c_kind, (K_STOP, K_YIELD, K_ALLWAY))]
+    log(f"  {len(ctl):,} signs and crossings: " + ", ".join(f"{sum(c[1] == k for c in ctl):,} {n}" for k, n in ((1, "signals"), (2, "stop signs"), (6, "all-way stops"), (3, "yields"), (4, "rail crossings"), (5, "cattle guards"))))
+    log(f"  {len(places):,} places, {len(pois):,} stops of interest, {len(rules):,} turn rules")
     log("reading land and water")
     areas, area_names = read_areas(A.pbf)
     log("  " + ", ".join(f"{len(v):,} {k}" for k, v in areas.items()))
@@ -642,7 +649,8 @@ def main():
 
     log("loading terrain")
     DZ = 11
-    dem, ox, oy = enrich.terrain(W.x, W.y, DZ, A.cache, A.terrain, log)
+    dem, ox, oy, known = enrich.terrain(W.x, W.y, DZ, A.cache, A.terrain, log)
+    pois = enrich.peaks(pois, dem, ox, oy, DZ)
 
     log("scoring curves, hills and scenery")
     L, T, C, H, S, U, up, dn = score_ways(
@@ -654,8 +662,7 @@ def main():
     per_lane = aadt / np.maximum(1, lanes) * 2
     Q = np.clip(1 - (np.log10(np.maximum(per_lane, 1)) - math.log10(300)) / (math.log10(20000) - math.log10(300)), 0, 1)
     # signals and stop signs along each segment
-    sig = np.isin(W.ref, np.array(signals, np.int64)) if signals else np.zeros(len(W.ref), bool)
-    stp = np.isin(W.ref, np.array(stops, np.int64)) if stops else np.zeros(len(W.ref), bool)
+    sig, stp = np.isin(W.ref, signals), np.isin(W.ref, stops)
     cs, cp = np.concatenate([[0], np.cumsum(sig)]), np.concatenate([[0], np.cumsum(stp)])
     nsig = (cs[et] - cs[es]).astype(np.float32)               # start-inclusive, end-exclusive
     nstp = (cp[et] - cp[es]).astype(np.float32)
@@ -687,7 +694,12 @@ def main():
     nflag = np.zeros(nn, np.uint8)
     nflag[nid[inv[sig & (nid[inv] >= 0)]]] |= 1
     nflag[nid[inv[stp & (nid[inv] >= 0)]]] |= 2
-    # a signal sitting just short of the junction still belongs to it
+    log("placing signs and signals")
+    deg = np.bincount(np.concatenate([na, nb]), minlength=nn)
+    x_seg, x_kind, x_dir, x_at = controls(W, es, et, eoff, L, c_id, c_kind, c_dir, deg, nid, inv, nflag)
+    log(f"  {len(x_seg):,} along roads, {np.sum(nflag > 0):,} at junctions")
+    log("sampling height along roads")
+    h_off, h_z = heights(W.off, W.x, W.y, (W.flg & F_BRIDGE) > 0, es, et, ew, L, dem, ox, oy, DZ)
     npx = 256.0 * 2 ** DZ
     wx = (nlon / 1e6 + 180) / 360 * npx
     sl = np.sin(np.radians(nlat / 1e6))
@@ -736,6 +748,7 @@ def main():
     for z in (10, 11):
         m = bz == z
         bx[m], by[m] = tile_of(nlon[na[m]] / 1e6, nlat[na[m]] / 1e6, z)
+    xo = np.argsort(x_seg, kind="stable"); x_seg, x_kind, x_dir, x_at = x_seg[xo], x_kind[xo], x_dir[xo], x_at[xo]
     order = np.lexsort((morton(nlon[na] + 180_000_000, nlat[na] + 90_000_000), by, bx, bz))
     order = order[keep[order]]
     key = np.stack([bz[order], bx[order], by[order]], 1)
@@ -761,7 +774,13 @@ def main():
                 if loc[b] >= 0:
                     rl.append([i, int(bz[b]), int(bx[b]), int(by[b]), int(loc[b]), only])
         cnts, geo = simp(g)
-        head = json.dumps({"n": len(nodes), "m": len(g), "p": int(cnts.sum()),
+        q0, q1 = np.searchsorted(x_seg, g), np.searchsorted(x_seg, g, side="right")
+        xi = np.repeat(q0 - np.concatenate([[0], np.cumsum(q1 - q0)[:-1]]), q1 - q0) + np.arange((q1 - q0).sum())
+        xl = np.repeat(np.arange(len(g)), q1 - q0)
+        hn = h_off[g + 1] - h_off[g]
+        hi = np.repeat(h_off[g] - np.concatenate([[0], np.cumsum(hn)[:-1]]), hn) + np.arange(hn.sum())
+        hz = h_z[hi] - np.where(np.concatenate([[True], np.diff(np.repeat(np.arange(len(g)), hn)) != 0])[:len(hi)], np.repeat(nele[na[g]], hn), np.concatenate([[0], h_z[hi][:-1]])[:len(hi)])
+        head = json.dumps({"n": len(nodes), "m": len(g), "p": int(cnts.sum()), "x": len(xi), "h": int(hn.sum()),
                            "names": [list(lab_list[k]) for k in labs.tolist()], "rules": rl},
                           ensure_ascii=False, separators=(",", ":")).encode()
         parts = [dz(nlon[nodes]), dz(nlat[nodes]), dz(nele[nodes]), nflag[nodes].tobytes(),
@@ -769,7 +788,8 @@ def main():
                  uv(np.maximum(1, np.round(L[g]))), uv(np.maximum(1, np.round(T[g] * 10))),
                  u8(np.round(C[g] * 50)), u8(np.round(H[g] * 50)), u8(np.round(Q[g] * 50)), u8(np.round(S[g] * 50)),
                  u8(np.round(sig_km[g] * 10)), uv(np.round(up[g])), uv(np.round(dn[g])),
-                 uv(cnts), zz(geo[:, 0]), zz(geo[:, 1])]
+                 uv(cnts), zz(geo[:, 0]), zz(geo[:, 1]),
+                 uv(np.diff(xl, prepend=0)), u8(x_kind[xi] | x_dir[xi] << 4), uv(x_at[xi]), zz(hz)]
         raw = b"LW01" + len(head).to_bytes(4, "little") + head + b"".join(parts)
         d = "g1" if z == 10 else "g2"
         sz = write_gz(f"{out}/{d}/{x}/{y}.bin", raw)
@@ -777,6 +797,10 @@ def main():
         total += sz
     log(f"  {len(man['g1'])} trip blocks ({sum(man['g1'].values()) / 1e6:.1f} MB), "
         f"{len(man['g2'])} local blocks ({sum(man['g2'].values()) / 1e6:.1f} MB)")
+
+    log("shading hills")
+    shade, ssize = enrich.shade(out, dem, known, ox, oy, DZ, A.workers, log) if A.terrain != "none" else ({}, 0)
+    log(f"  {sum(len(v) for z in shade.values() for v in z.values()):,} tiles ({ssize / 1e6:.1f} MB)")
 
     # ---- map tiles
     log("drawing map tiles")
@@ -790,7 +814,7 @@ def main():
     # ---- place list for searching with no signal
     order_k = {"city": 0, "town": 1, "park": 2, "village": 3, "lake": 4, "hamlet": 5, "suburb": 6, "neighbourhood": 7, "locality": 8}
     seen, pl = set(), []
-    for p in sorted(places + area_names + [(n, k, round(x, 5), round(y, 5), 0) for k, n, x, y in pois if k != "fuel" and n != "Viewpoint"],
+    for p in sorted(places + area_names + [(n, k, round(x, 5), round(y, 5), 0) for k, n, x, y, *_ in pois if k != "fuel" and n != "Viewpoint"],
                     key=lambda p: (order_k.get(p[1], 9), -p[4])):
         k = (p[0], round(p[2], 1), round(p[3], 1))
         if k not in seen:
@@ -804,8 +828,8 @@ def main():
         "bounds": [round(float(v), 4) for v in bbox],
         "counts": bool((flg & F_COUNT).any()), "terrain": bool(dem.any()),
         "roadKm": int(L[keep].sum() / 1000), "funKm": int(L[ok & (F > .5)].sum() / 1000),
-        "g1": man["g1"], "g2": man["g2"], "map": tiles,
-        "bytes": {"graph": total, "map": tsize},
+        "g1": man["g1"], "g2": man["g2"], "map": tiles, "shade": shade,
+        "bytes": {"graph": total, "map": tsize, "shade": ssize},
     }
     with open(f"{out}/manifest.json", "w") as f:
         json.dump(manifest, f, separators=(",", ":"))
@@ -839,6 +863,96 @@ def main():
     for s, l, k in top:
         log(f"   {s * 100:3.0f}  {l / 1609:5.1f} mi  {k[0]} {k[1]}")
     log("done")
+
+
+def controls(W, es, et, eoff, L, c_id, c_kind, c_dir, deg, nid, inv, nflag):
+    """
+    Puts each sign, signal and crossing on the stretch of road it governs, and says which way of travel it is for.
+    Mappers usually say. When they don't, a sign belongs to the junction it stands closest to.
+    Signs drawn right on a junction go into the junction's own flags (stop 2, all-way 4, rail 8, cattle 16, yield 32).
+    """
+    bit = np.zeros(8, np.uint8); bit[[K_STOP, K_ALLWAY, K_RAIL, K_CATTLE, K_YIELD]] = [2, 6, 8, 16, 32]
+    O = [[], [], [], []]
+    if not len(c_id):
+        return tuple(np.zeros(0, np.int64) for _ in O)
+    at = np.searchsorted(c_id, W.ref); at[at == len(c_id)] = 0
+    P = np.flatnonzero(c_id[at] == W.ref)
+    way = np.searchsorted(W.off, P, side="right") - 1
+    kx = 111320 * np.cos(np.radians(W.y[P]))
+    for p, w, c in zip(P.tolist(), way.tolist(), at[P].tolist()):
+        k, d = int(c_kind[c]), int(c_dir[c])
+        a, b = int(eoff[w]), int(eoff[w + 1])
+        g = a + int(np.searchsorted(et[a:b], p))                      # segment whose end is at or after this point
+        if g >= b:
+            continue
+        one = bool(W.flg[w] & F_ONEWAY)
+        tie = p == et[g] or p == es[g]
+        if tie and deg[nid[inv[p]]] >= 3 and not d:
+            nflag[nid[inv[p]]] |= bit[k]                              # signals are flagged already
+            continue
+        if k in (K_RAIL, K_CATTLE):
+            d = 1 if one else 3
+        if tie:                                                       # where two pieces of road meet: the piece you arrive on
+            for q in (g, g + 1):
+                if q >= b:
+                    continue
+                if p == et[q] and (not d or d & 1):
+                    O[0].append(q); O[1].append(k); O[2].append(1); O[3].append(L[q])
+                elif p == es[q] and not one and (not d or d & 2):
+                    O[0].append(q); O[1].append(k); O[2].append(2); O[3].append(0)
+            continue
+        i = np.arange(es[g], et[g])
+        c0 = np.cumsum(np.hypot((W.x[i + 1] - W.x[i]) * 111320 * math.cos(math.radians(W.y[p])), (W.y[i + 1] - W.y[i]) * 110574))
+        s = float(c0[p - es[g] - 1])
+        if one:
+            d = 1
+        elif not d:
+            far = min(s, L[g] - s) > 90
+            d = 3 if far and k == K_SIGNAL else 1 if L[g] - s <= s else 2
+        O[0].append(g); O[1].append(k); O[2].append(d); O[3].append(s)
+    return tuple(np.round(np.array(o, np.float64)).astype(np.int64) for o in O)
+
+
+HSTEP = 250
+
+
+@njit(cache=True)
+def _heights(off, X, Y, bridge, es, et, ew, k, hoff, dem, ox, oy, demz):
+    out = np.zeros(hoff[-1], np.int64)
+    npx = 256.0 * 2.0 ** demz
+
+    def z(x, y):
+        s = math.sin(math.radians(y))
+        return bilinear(dem, ox, oy, (x + 180.0) / 360.0 * npx, (0.5 - math.log((1 + s) / (1 - s)) / (4 * math.pi)) * npx)
+
+    for g in range(len(es)):
+        if not k[g]:
+            continue
+        a, b = es[g], et[g]
+        kx, ky = 111320.0 * math.cos(math.radians(Y[a])), 110574.0
+        d = np.zeros(b - a + 1)
+        for i in range(a + 1, b + 1):
+            d[i - a] = d[i - a - 1] + math.hypot((X[i] - X[i - 1]) * kx, (Y[i] - Y[i - 1]) * ky)
+        D = d[-1]
+        for j in range(k[g]):
+            v = 0.0
+            for o in (-45.0, 0.0, 45.0):
+                s = min(D, max(0.0, D * (j + 1) / (k[g] + 1) + o))
+                i = min(b - a, max(1, np.searchsorted(d, s)))
+                q = d[i] - d[i - 1]
+                r = (s - d[i - 1]) / q if q > 0 else 0.0
+                v += z(X[a + i - 1] + (X[a + i] - X[a + i - 1]) * r, Y[a + i - 1] + (Y[a + i] - Y[a + i - 1]) * r) / 3
+            if bridge[ew[g]]:
+                v = z(X[a], Y[a]) + (z(X[b], Y[b]) - z(X[a], Y[a])) * (j + 1) / (k[g] + 1)
+            out[hoff[g] + j] = int(round(v))
+    return out
+
+
+def heights(off, X, Y, bridge, es, et, ew, L, dem, ox, oy, demz):
+    """a height every 250 m along each segment; how many follows from its length, so the app can work it out too"""
+    k = np.minimum(255, np.maximum(1, np.round(L)).astype(np.int64) // HSTEP)
+    hoff = np.concatenate([[0], np.cumsum(k)])
+    return hoff, _heights(off, X, Y, bridge, es, et, ew, k, hoff, dem, ox, oy, demz)
 
 
 def simplify_points(W, es, et):

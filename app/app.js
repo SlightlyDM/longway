@@ -5,7 +5,7 @@
 const $ = id => document.getElementById(id), esc = LW.esc;
 const store = { get(k, d) { try { const v = localStorage.getItem('lw.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } }, set(k, v) { try { localStorage.setItem('lw.' + k, JSON.stringify(v)); } catch { /* private mode */ } }, del(k) { try { localStorage.removeItem('lw.' + k); } catch { /* same */ } } };
 const EXTRA = [0, 5, 10, 15, 20, 30, 45, 60, 75, 90, 120, 150, 180, 240], LOOPS = [30, 45, 60, 75, 90, 105, 120, 150, 180, 210, 240, 300, 360, 480];
-const DEF = { weights: { curves: 1, hills: 1, quiet: 1, scenery: 1 }, avoid: { gravel: true, tolls: true, freeways: false, streets: true }, voice: true, bends: true, look: 'auto', key: '' };
+const DEF = { weights: { curves: 1, hills: 1, quiet: 1, scenery: 1 }, avoid: { gravel: true, tolls: true, freeways: false, streets: true }, voice: true, bends: true, signs: true, hills: true, trips: true, look: 'auto', key: '' };
 const S = { mode: 'go', from: null, to: null, extra: store.get('extra', 5), loop: store.get('loop', 6), toward: '', me: null, route: null, nav: null, busy: 0, fun: store.get('fun', false), set: Object.assign({}, DEF, store.get('set', {})), ratings: store.get('ratings', []), learned: null };
 const demo = self.LW_DEMO || null;
 let man, map, meM, toM, fromM, wk, reqId = 0, places = null, watch = null;
@@ -26,7 +26,7 @@ async function file(path) {
    Two things can change on the server: the app, and the road data.
    The app swaps itself in the moment it can do so without interrupting anything.
    Road data goes into a second store first, and only replaces the old one once it is all there. */
-const VERSION = '__STAMP__', NEWS = 'New: Car sends your route to Android Auto through OsmAnd.';
+const VERSION = '__STAMP__', NEWS = 'New: trip recaps you can rate, stop signs ahead, and hills on the map.';
 const META = 'lw-meta', dataName = async () => { const r = await (await caches.open(META)).match('active'); return r ? r.text() : 'lw-data'; };
 const dataCache = async () => { if (demo || !('caches' in self)) return null; try { return await caches.open(await dataName()); } catch { return null; } };
 async function useData(name) {                 // make this the live store and drop the others
@@ -39,13 +39,13 @@ async function getManifest() {
   if (old) return old.json();
   const r = await fetch(url, { cache: 'no-store' }); if (!r.ok) throw new Error('none'); if (c) await c.put(url, r.clone()); return r.json();
 }
-const busy = () => S.nav || S.busy || S.lost || S.dl;
+const busy = () => S.nav || S.busy || S.lost || S.dl || S.recap;
 function reload() {                            // come back to the same screen
   try { sessionStorage.setItem('lw.form', JSON.stringify({ mode: S.mode, from: S.from, to: S.to, toward: S.toward })); } catch { /* starts fresh instead */ }
   location.reload();
 }
 function applyUpdate(now) {
-  if (!S.upd || busy()) return; const idle = !S.route && $('search').hidden && $('settings').hidden && $('car').hidden;
+  if (!S.upd || busy()) return; const idle = !S.route && $('search').hidden && $('settings').hidden && $('car').hidden && $('trips').hidden && !S.recap;
   if (now || (idle && (document.hidden || performance.now() < 20000))) return reload();
   if (!S.told) { S.told = true; toast('An update is ready', 'Restart', () => applyUpdate(true), 9000); }
 }
@@ -101,9 +101,12 @@ function pushPrefs() { wk.postMessage({ type: 'prefs', prefs: { weights: S.set.w
 /* --------------------------------------------------------------- map */
 const night = () => { const l = S.set.look; if (l !== 'auto') return l === 'night'; const h = new Date().getHours() + new Date().getMinutes() / 60, m = new Date().getMonth(), late = m > 3 && m < 9 ? 20.3 : 18, early = m > 3 && m < 9 ? 6.4 : 7; return h >= late || h < early; };
 function look() { const n = night(); if (S.isNight === n) return; S.isNight = n; document.documentElement.dataset.look = n ? 'night' : 'day'; if (map) map.setStyle(LW.mapStyle(n, S.fun), { diff: false }); }
+const BLANK = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4XmNgYGBgAAAABQABGWkDzwAAAABJRU5ErkJggg=='), c => c.charCodeAt(0));      // an empty picture, for squares with no hills
 function initMap() {
   maplibregl.addProtocol('lw', async p => {
     const path = decodeURIComponent(p.url.slice(5)); let d = null;
+    const h = path.match(/^data\/shade\/(\d+)\/(\d+)\/(\d+)/);
+    if (h) { let d = null; if (((man.shade[h[1]] || {})[h[2]] || []).includes(+h[3])) try { d = await file(path); } catch { /* not saved */ } return { data: (d || BLANK).slice().buffer }; }
     const t = path.match(/^data\/map\/(\d+)\/(\d+)\/(\d+)/);
     if (t && !(man.map[t[1]] && man.map[t[1]][t[2]] && man.map[t[1]][t[2]].includes(+t[3]))) return { data: new ArrayBuffer(0) };
     try { d = await file(path); } catch { /* not saved and no signal: leave that square blank */ }
@@ -111,22 +114,22 @@ function initMap() {
   });
   const b = man.bounds, home = { lon: -95.4613, lat: 30.1658 }, inB = p => p.lon > b[0] && p.lon < b[2] && p.lat > b[1] && p.lat < b[3];
   const last = store.get('view', null) || (inB(home) ? { ...home, z: 10 } : { lon: (b[0] + b[2]) / 2, lat: (b[1] + b[3]) / 2, z: demo ? 10.4 : 6 });
-  LW.sources.bounds = b; S.isNight = night(); document.documentElement.dataset.look = S.isNight ? 'night' : 'day';
+  LW.sources.bounds = b; LW.sources.shade = !!man.shade; LW.hills = S.set.hills; S.isNight = night(); document.documentElement.dataset.look = S.isNight ? 'night' : 'day';
   map = new maplibregl.Map({ container: 'map', style: LW.mapStyle(S.isNight, S.fun), center: [last.lon, last.lat], zoom: last.z, minZoom: 4.5, maxZoom: 18.5, attributionControl: false, pitchWithRotate: false, dragRotate: false, fadeDuration: 100 });
-  map.addControl(new maplibregl.AttributionControl({ compact: false }), 'bottom-left'); map.touchZoomRotate.disableRotation();
-  map.on('moveend', () => { if (!S.nav) { const c = map.getCenter(); store.set('view', { lon: c.lng, lat: c.lat, z: map.getZoom() }); } });
+  self.LWmap = map; map.addControl(new maplibregl.AttributionControl({ compact: false }), 'bottom-left'); map.touchZoomRotate.disableRotation();
+  map.on('moveend', () => { if (!S.nav && !S.recap) { const c = map.getCenter(); store.set('view', { lon: c.lng, lat: c.lat, z: map.getZoom() }); } });
   // press and hold to pick a spot
   let t = null; const off = () => { clearTimeout(t); t = null; };
-  map.on('touchstart', e => { off(); if (S.nav || e.points.length > 1) return; t = setTimeout(() => dropPin(e.lngLat), 550); });
+  map.on('touchstart', e => { off(); if (S.nav || S.recap || e.points.length > 1) return; t = setTimeout(() => dropPin(e.lngLat), 550); });
   for (const ev of ['touchend', 'touchmove', 'touchcancel', 'move']) map.on(ev, off);
   map.on('touchstart', () => { S.touching = true; }); map.on('touchend', () => { S.touching = false; if (!S.pinLifted) S.pinLifted = Date.now(); });
-  map.on('contextmenu', e => { if (!S.nav) dropPin(e.lngLat); });
+  map.on('contextmenu', e => { if (!S.nav && !S.recap) dropPin(e.lngLat); }); map.on('styleimagemissing', e => LW.icon(map, e.id));
   map.on('dragstart', () => { if (S.nav) { S.free = true; document.body.classList.add('free'); } });
   setInterval(look, 60000);
 }
 const wide = () => innerWidth >= 800 || (innerWidth > innerHeight && innerHeight < 560);
 function marker(cls, html = '') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; return d; }
-function sheetSize() { requestAnimationFrame(() => { const e = $(S.nav ? 'dash' : 'sheet'); document.documentElement.style.setProperty('--sheet', e.offsetHeight + 'px'); }); }
+function sheetSize() { requestAnimationFrame(() => { if (S.nav) document.documentElement.style.setProperty('--sign', $('sign').getBoundingClientRect().bottom + 'px'); const e = $(S.nav ? 'dash' : S.recap ? 'recap' : 'sheet'); document.documentElement.style.setProperty('--sheet', e.offsetHeight + 'px'); }); }
 function drawRoute(r) {
   const f = [];
   if (r) {
@@ -159,7 +162,7 @@ function onFix(f) {
   if (f.acc > 120 && S.me && !demo) return;
   const p = S.me;
   if (f.heading == null && p) { const d = LW.hav(p.lat, p.lon, f.lat, f.lon); f.heading = d > 6 ? LW.bearing(p.lat, p.lon, f.lat, f.lon) : p.heading; if (f.speed == null) f.speed = Math.min(60, d / Math.max(.5, (f.t - p.t) / 1000)); }
-  S.me = f;
+  S.me = f; if (S.nav && !S.sim) T.add(f);
   if (S.nav) navFix(f); else place(f.lat, f.lon, f.heading);
 }
 function place(lat, lon, h) {
@@ -216,16 +219,18 @@ function showResult() {
   if (notes.length) h += `<p class="note">${notes.join(' ')}</p>`;
   el.innerHTML = h; el.hidden = false; $('plan').hidden = true; profile($('prof'), r);
 }
-function profile(svg, r) {
-  const D = r.meters || 1, z = r.ele.map(e => e[1]), lo = Math.min(...z), hi = Math.max(...z), flat = hi - lo < 25, W = svg.clientWidth || 330, H = flat ? 22 : 46; svg.style.height = H + 'px';
-  const x = m => m / D * W, y = v => flat ? 0 : 4 + (H - 18) * (1 - (v - lo) / (hi - lo));
-  const at = m => { const e = r.ele; let i = 1; while (i < e.length - 1 && e[i][0] < m) i++; const q = e[i][0] - e[i - 1][0]; return e[i - 1][1] + (q ? (m - e[i - 1][0]) / q : 0) * (e[i][1] - e[i - 1][1]); };
+function profile(svg, r, tall, base = 14) {
+  const D = r.meters || 1, z = r.ele.map(e => e[1]), lo = Math.min(...z), hi = Math.max(...z), flat = hi - lo < 25, W = svg.clientWidth || 330, H = tall || (flat ? 22 : 46); svg.style.height = H + 'px';
+  const x = m => m / D * W, y = v => flat ? 0 : 4 + (H - 4 - base) * (1 - (v - lo) / (hi - lo));
+  const at = m => LW.eleAt(r, m);
   let s = '', cur = null; const bars = [];
   for (const g of r.segs) { const c = LW.funColor(g.f); if (cur && cur.c === c) cur.b = r.cum[g.b]; else bars.push(cur = { c, a: r.cum[g.a], b: r.cum[g.b] }); }
   for (const b of bars) { const n = Math.max(1, Math.round((x(b.b) - x(b.a)) / 4)); let p = `M${x(b.a).toFixed(1)} ${H}`; for (let i = 0; i <= n; i++) { const m = b.a + (b.b - b.a) * i / n; p += `L${x(m).toFixed(1)} ${y(at(m)).toFixed(1)}`; } s += `<path d="${p}L${(x(b.b) + .4).toFixed(1)} ${H}z" fill="${b.c}" stroke="none"/>`; }
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.innerHTML = s;
 }
-const ribbon = r => { const g = []; for (const s of r.segs) { const c = LW.funColor(s.f), a = (r.cum[s.a] / r.meters * 100).toFixed(2), b = (r.cum[s.b] / r.meters * 100).toFixed(2); g.push(`${c} ${a}%`, `${c} ${b}%`); } return `linear-gradient(90deg,${g.join(',')})`; };
+function hillRibbon(r) {                       // the whole trip along the bottom while driving
+  const el = $('ribbon'), v = el.querySelector('svg'); el.classList.toggle('flat', Math.max(...r.ele.map(e => e[1])) - Math.min(...r.ele.map(e => e[1])) < 25); profile(v, r, el.classList.contains('flat') ? 12 : 34, 6); v.style.height = ''; el.lastElementChild.style.left = 0;
+}
 
 /* ----------------------------------------------------------- driving */
 let voice = null;
@@ -238,24 +243,27 @@ let lock = null;
 const awake = async () => { try { lock = await navigator.wakeLock.request('screen'); } catch { /* older phone: screen may dim */ } };
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.nav) awake(); });
 function start(sim, r = S.route, keep) {
-  if (!r) return; S.trip = r; S.nav = new LW.Nav(r); S.free = false; S.shown = { at: 0 }; S.lostAt = 0; S.sim = sim ? { at: 0, v: 0, k: 4 } : null;
+  if (!r) return; S.trip = r; S.nav = new LW.Nav(r, { signs: S.set.signs }); S.free = false; S.shown = { at: 0 }; S.lostAt = 0; S.sim = sim ? { at: 0, v: 0, k: 4 } : null;
   if (!keep) { S.endBy = Date.now() + r.seconds * 1000; const s1 = r.steps[1]; speak(LW.speakable(r.steps[0].text + (s1.at < 200 && s1.type !== 'arrive' ? ', then ' + s1.text[0].toLowerCase() + s1.text.slice(1) : ''))); awake(); }
-  document.body.classList.add('drive'); document.body.classList.remove('free'); $('ribbon').style.background = ribbon(r); $('ribbon').innerHTML = '<i></i>';
+  document.body.classList.add('drive'); document.body.classList.remove('free'); if (!sim && !demo) T.begin(r); hillRibbon(r);
   $('sign').classList.remove('re'); drawRoute(r); sheetSize(); menu(); save();
   if (sim) { clearInterval(S.simT); S.simT = setInterval(simStep, 1000); simStep(); }
   else { locate().then(m => { if (m) navFix(m); }); clearInterval(S.trafficT); S.trafficT = setInterval(checkTraffic, 300000); saveAround(r); }
   if (!S.raf) S.raf = requestAnimationFrame(frame);
 }
+// out of the driving view in one step: easing out of it could be cut short and leave the map off center
+const level = () => { map.stop(); map.jumpTo({ pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 } }); };
 function menu() {
   $('d-mute').textContent = S.set.voice ? 'Mute' : 'Unmute'; $('d-direct').textContent = S.trip && S.trip.loop ? 'Head home' : 'Go direct';
   if (S.sim) { $('d-direct').textContent = `Speed ${S.sim.k}×`; } $('d-end').textContent = 'End';
 }
 function save() { if (S.sim || demo) return; const r = S.trip; store.set('trip', { save: r.save, name: r.name, loop: r.loop, to: r.to, from: r.from, budget: r.budget, t: Date.now() }); }
 function end() {
-  clearInterval(S.simT); clearInterval(S.trafficT); S.nav = null; S.sim = null; S.trip = null; document.body.classList.remove('drive', 'free'); $('bend').hidden = true; store.del('trip');
+  clearInterval(S.simT); clearInterval(S.trafficT); S.nav = null; S.sim = null; S.trip = null; document.body.classList.remove('drive', 'free'); $('bend').hidden = true; $('ahead').hidden = true; store.del('trip'); const drove = T.finish();
   if (lock) { lock.release().catch(() => {}); lock = null; } if ('speechSynthesis' in self) speechSynthesis.cancel();
-  map.easeTo({ pitch: 0, bearing: 0, duration: 400, padding: { top: 0, bottom: 0, left: 0, right: 0 } });
-  if (S.route) { drawRoute(S.route); fit(S.route); showResult(); } else drawRoute(null); buttons(); if (!demo) { checkUpdates(); applyUpdate(); }
+  level();
+  if (S.route) { drawRoute(S.route); fit(S.route); showResult(); } else drawRoute(null); buttons(); if (demo) return;
+  drove.then(m => { if (S.nav) return; if (m && m.meters > 2400) T.open(m.id, 'drive'); else if (m) toast('Trip saved', 'Recap', () => T.open(m.id, 'drive')); checkUpdates(); applyUpdate(); });
 }
 function navFix(f) {
   const u = S.nav.update(f); S.u = u; const st = u.step;
@@ -267,14 +275,15 @@ function navFix(f) {
     $('sign-road').textContent = u.done ? (S.trip.loop ? 'Back where you started' : S.trip.name || '') : st.type === 'arrive' ? (S.trip.loop ? 'Back where you started' : S.trip.name || 'Destination') : st.road || st.text;
     $('sign-then').hidden = !u.then; if (u.then) $('sign-then').innerHTML = 'Then ' + LW.arrow(u.then);
   }
-  for (const s of u.say) speak(s);
+  for (const s of u.say) speak(s); const sg = Math.round($('sign').getBoundingClientRect().bottom); if (sg !== S.signH) { S.signH = sg; document.documentElement.style.setProperty('--sign', sg + 'px'); }
   const b = S.set.bends && u.bend && !S.lost ? u.bend : null; $('bend').hidden = !b;
   if (b) { $('bend').className = 'drive-only ' + (b.side === 'left' ? 'l' : 'r'); $('bend').innerHTML = b.hairpin ? '<svg viewBox="0 0 48 48"><path d="M14 44V18a9 9 0 0 1 18 0v14M24 26l8 9 8-9"/></svg>' : '<svg viewBox="0 0 48 48"><path d="M16 44V26q0-8 8-8h14M29 8l10 10-10 10"/></svg>'; }
   const left = u.timeLeft + (S.trip.trafficDelay || 0) * (u.left / Math.max(1, S.trip.meters));
   $('eta-time').textContent = u.done ? 'Done' : new Date(Date.now() + left * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  const [ld, lu] = LW.dist(u.left); $('eta-left').textContent = u.done ? '' : `${LW.dur(left)}, ${ld} ${lu}`;
-  $('spd').textContent = Math.round(u.speed * 2.237); const lm = u.seg && u.seg.posted && !S.lost ? u.seg.mph : 0; $('lim').hidden = !lm; if (lm) { $('lim').textContent = lm; }
-  $('ribbon').firstChild.style.left = Math.min(100, u.pos / S.trip.meters * 100) + '%';
+  const [ld, lu] = LW.dist(u.left); const z = S.trip.ele[0] && S.trip.ele.some(e => e[1] > 0) && !u.offRoute ? Math.round(LW.eleAt(S.trip, u.pos) * 3.28084 / 10) * 10 : null; $('eta-left').innerHTML = u.done ? '' : `<span>${LW.dur(left)}, ${ld} ${lu}</span>${z === null ? '' : `<span>At ${z.toLocaleString('en-US')} ft</span>`}`;
+  const mph = Math.round(u.speed * 2.237), lm = u.seg && u.seg.posted && !S.lost && !u.offRoute ? u.seg.mph : 0; $('spd').textContent = mph; $('lim').hidden = !lm; if (lm) $('lim').lastElementChild.textContent = lm; $('gauge').classList.toggle('over', !!lm && mph >= lm + 5);
+  const st2 = S.set.signs && !S.lost ? u.stop : null, A = $('ahead'); A.hidden = !st2; if (st2) { if (A.dataset.k !== st2.kind) { A.dataset.k = st2.kind; A.firstElementChild.innerHTML = LW.stopSign(st2.kind); } const [dn, du] = LW.dist(st2.to); A.lastElementChild.textContent = st2.to < 25 ? 'Here' : `${dn} ${du}`; }
+  $('ribbon').lastElementChild.style.left = Math.min(100, u.pos / S.trip.meters * 100) + '%';
   if (u.done && !S.done) { S.done = true; setTimeout(() => { S.done = false; if (S.nav) end(); }, 9000); }
 }
 async function lost(f) {
@@ -325,9 +334,16 @@ function frame(ts) {
 }
 async function thumb(v) {
   if (!S.nav) return; const b = $(v > 0 ? 't-up' : 't-dn'); b.classList.add('hit'); setTimeout(() => b.classList.remove('hit'), 500); if (navigator.vibrate) navigator.vibrate(30);
-  const { r } = await ask('rate', { v, seg: S.nav.segAt(S.nav.pos) }); const old = S.ratings; S.ratings = old.filter(q => q.keys.filter(k => r.keys.includes(k)).length <= Math.min(q.keys.length, r.keys.length) / 2).concat(r); store.set('ratings', S.ratings); pushPrefs();      // a second opinion on the same stretch replaces the first
-  toast(`${r.name}: ${v > 0 ? 'more like this' : 'less like this'}`, 'Undo', () => { S.ratings = old; store.set('ratings', old); pushPrefs(); });
+  const { r } = await ask('rate', { v, seg: S.nav.segAt(S.nav.pos) }), undo = addRating(r);
+  toast(`${r.name}: ${v > 0 ? 'more like this' : 'less like this'}`, 'Undo', undo);
 }
+function addRating(r) {                        // the newest opinion wins on any road it covers. v 0 just clears
+  const old = S.ratings, mine = new Set(r.keys); S.ratings = old.flatMap(q => { const keys = q.keys.filter(k => !mine.has(k)), left = keys.length / q.keys.length; return left === 1 ? [q] : !keys.length || (left < .5 && (q.m || 0) < 4000) ? [] : [{ ...q, keys, m: Math.round((q.m || 0) * left) }]; });
+  if (r.v) S.ratings = S.ratings.concat(r); store.set('ratings', S.ratings); pushPrefs(); return () => { S.ratings = old; store.set('ratings', old); pushPrefs(); };
+}
+
+/* ------------------------------------------------------------- trips */
+const T = LW.Trips({ S, ask, toast: (...a) => toast(...a), marker, map: () => map, drawRoute: r => drawRoute(r), wide, sheetSize, addRating, back() { sheetSize(); if (S.route) { drawRoute(S.route); fit(S.route); } else { drawRoute(null); const v = store.get('view', null); if (v) map.jumpTo({ center: [v.lon, v.lat], zoom: v.z }); } ends(); if (!demo) applyUpdate(); } });
 
 /* ------------------------------------------------------------ search */
 let field = 'to', timer = 0, seq = 0;
@@ -436,13 +452,13 @@ function sendToCar() {
   const r = S.route; if (!r) return; const t = new Date(), title = r.loop ? 'Long Way loop' : 'Long Way to ' + r.name, two = n => String(n).padStart(2, '0');
   const file = `${title.normalize('NFD').replace(/[^A-Za-z0-9 -]/g, '').slice(0, 46).trim()} ${two(t.getHours())}${two(t.getMinutes())}.gpx`, a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([LW.gpx(r, title)], { type: 'application/gpx+xml' })); a.download = file; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-  store.set('carSet', true); $('car').hidden = true; toast('Open the download in OsmAnd, then Follow track', 'Help', carPage, 12000);
+  T.savePlan(r, r.loop ? 'Loop ride' : 'To ' + r.name); store.set('carSet', true); $('car').hidden = true; toast('Open the download in OsmAnd, then Follow track', 'Help', carPage, 12000);
 }
 function carPage() {
   $('car-body').innerHTML = `<p>OsmAnd is a free map app that works with Android Auto. Long Way hands it your exact route, with the turns and road names.</p>
   <h2>Set up once</h2><ol><li>Install <a href="https://play.google.com/store/apps/details?id=net.osmand" target="_blank" rel="noopener">OsmAnd from the Play Store</a>. Copies from anywhere else don’t show up in the car.</li><li>Open it, allow location, and download its Texas map. Do that on Wi-Fi, since it’s a big file.</li></ol>
   <h2>Each trip, while parked</h2><ol><li>Tap the button below. Chrome downloads a small route file.</li><li>Open that download and pick OsmAnd.</li><li>In OsmAnd, tap <b>Follow track</b>, then <b>Start</b>.</li><li>Plug in or connect to the car and choose OsmAnd on its screen.</li></ol>
-  <button class="primary" id="car-go">${S.route ? 'Send this route' : 'Plan a route first'}</button><p style="margin-top:14px">Once it’s in OsmAnd, that app does the talking and rerouting. Your fun settings, thumbs and live traffic stay here.</p>`;
+  <button class="primary" id="car-go">${S.route ? 'Send this route' : 'Plan a route first'}</button><p style="margin-top:14px">Once it’s in OsmAnd, that app does the talking and rerouting. Your fun settings, thumbs and live traffic stay here. The route is also kept under Trips, so you can rate the roads after the drive.</p>`;
   $('car').hidden = false; $('car-go').onclick = () => S.route ? sendToCar() : ($('car').hidden = true);
 }
 
@@ -455,11 +471,11 @@ function openSet() {
   let taste = ''; if (L && L.n) { const top = Object.entries(L.w).filter(([, v]) => Math.abs(v - 1) > .05).sort((x, y) => Math.abs(y[1] - 1) - Math.abs(x[1] - 1)).slice(0, 2).map(([k, v]) => `${v > 1 ? 'more' : 'less'} weight on ${k}`); taste = `<p>From ${L.n} rated ${L.n === 1 ? 'road' : 'roads'}: ${top.join(' and ') || 'no clear lean yet'}. <button id="s-forget" style="color:var(--red);font-weight:600">Clear ratings</button></p>`; }
   $('set-body').innerHTML = `<h2>What makes a road fun</h2><p>Slide right for more of it, all the way left to ignore it.</p>${dial('curves', 'Curves')}${dial('hills', 'Hills')}${dial('quiet', 'Low traffic')}${dial('scenery', 'Woods, water, parks')}${taste}
   <h2>Avoid</h2>${sw('gravel', 'Gravel and dirt', '', a.gravel)}${sw('tolls', 'Toll roads', '', a.tolls)}${sw('freeways', 'Freeways', 'Even when they’re the quick way between good parts', a.freeways)}${sw('streets', 'Neighborhood streets', '', a.streets)}
-  <h2>Driving</h2>${sw('voice', 'Spoken directions', '', s.voice)}${sw('bends', 'Sharp-curve signs', 'Judged from the map, so they can miss one', s.bends)}<div class="row"><span>Map colors</span><div class="pick" id="s-look">${['auto', 'day', 'night'].map(x => `<button data-v="${x}" class="${s.look === x ? 'on' : ''}">${x[0].toUpperCase() + x.slice(1)}</button>`).join('')}</div></div>
+  <h2>Driving</h2>${sw('voice', 'Spoken directions', '', s.voice)}${sw('signs', 'Stop signs and lights ahead', 'From OpenStreetMap, which is missing some. A yellow STOP? means a bigger road is coming and there’s probably a sign', s.signs)}${sw('bends', 'Sharp-curve signs', 'Judged from the map, so they can miss one', s.bends)}${sw('trips', 'Save my drives', 'Kept on this phone for recaps', s.trips)}<div class="row"><span>Map colors</span><div class="pick" id="s-look">${['auto', 'day', 'night'].map(x => `<button data-v="${x}" class="${s.look === x ? 'on' : ''}">${x[0].toUpperCase() + x.slice(1)}</button>`).join('')}</div></div>${sw('hills', 'Hills and peaks on the map', '', s.hills)}
   ${demo ? '' : `<h2>Without a signal</h2><p id="s-off"></p><div class="meter" id="s-meter" hidden><i></i></div><button class="plain" id="s-dl"></button>
   <h2>Live traffic</h2><p>Paste a TomTom developer key to route around jams and closures. Without one, trips use average traffic counts and typical rush hours.</p><input type="text" id="s-key" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="TomTom key" value="${esc(s.key)}">`}
   <h2>About the data</h2><p>${esc(man.region)}: ${Math.round(man.roadKm / 1.609).toLocaleString()} miles of road, processed ${man.build.slice(4, 6)}/${man.build.slice(6, 8)}/${man.build.slice(0, 4)}. Roads © OpenStreetMap contributors.${man.counts ? ' Traffic counts from TxDOT.' : ''}${man.terrain ? ' Terrain from AWS Terrain Tiles.' : ''} Address search by Photon and Nominatim.</p>${demo ? '' : `<h2>App version</h2><p>${esc(VERSION)}. Updates install on their own, never in the middle of a trip.</p><button class="plain" id="s-up">Check for updates</button>`}`;
-  const B = $('set-body'); B.querySelectorAll('[data-k]').forEach(i => { i.onchange = () => { const k = i.dataset.k; if (k in a) { a[k] = i.checked; changed = true; } else s[k] = i.checked; store.set('set', s); }; });
+  const B = $('set-body'); B.querySelectorAll('[data-k]').forEach(i => { i.onchange = () => { const k = i.dataset.k; if (k in a) { a[k] = i.checked; changed = true; } else s[k] = i.checked; if (k === 'hills') { LW.hills = s.hills; for (const l of ['shade', 'l-peak']) if (map.getLayer(l)) map.setLayoutProperty(l, 'visibility', s.hills ? 'visible' : 'none'); } store.set('set', s); }; });
   B.querySelectorAll('[data-w]').forEach(i => { i.onchange = () => { w[i.dataset.w] = +i.value; changed = true; store.set('set', s); }; });
   B.querySelectorAll('#s-look button').forEach(b => { b.onclick = () => { s.look = b.dataset.v; store.set('set', s); B.querySelectorAll('#s-look button').forEach(x => x.classList.toggle('on', x === b)); look(); }; });
   if ($('s-forget')) $('s-forget').onclick = () => { S.ratings = []; store.set('ratings', []); S.learned = null; pushPrefs(); changed = true; openSet(); };
@@ -468,17 +484,18 @@ function openSet() {
 function closeSet() { pushPrefs(); if (changed && S.route) { if (S.busy) S.replan = true; else plan(); } }
 
 /* ------------------------------------------------------ saving for offline */
-const allFiles = m => { const o = ['data/places.json']; for (const k in m.g1) o.push(`data/g1/${k}.bin`); for (const k in m.g2) o.push(`data/g2/${k}.bin`); for (const z in m.map) for (const x in m.map[z]) for (const y of m.map[z][x]) o.push(`data/map/${z}/${x}/${y}.pbf`); return o; };
+const allFiles = m => { const o = ['data/places.json']; for (const k in m.g1) o.push(`data/g1/${k}.bin`); for (const k in m.g2) o.push(`data/g2/${k}.bin`); for (const z in m.map) for (const x in m.map[z]) for (const y of m.map[z][x]) o.push(`data/map/${z}/${x}/${y}.pbf`); for (const z in m.shade || {}) for (const x in m.shade[z]) for (const y of m.shade[z][x]) o.push(`data/shade/${z}/${x}/${y}.png`); return o; };
 async function fetchAll(list, onp, ctl, name, v = man.build) {
   const c = name ? await caches.open(name) : await dataCache(); if (!c) throw new Error('nocache'); const have = new Set((await c.keys()).map(r => new URL(r.url).pathname)), base = new URL('./', location.href).pathname, q = list.filter(f => !have.has(base + f)), n = list.length; let done = n - q.length, bad = 0; onp(done / n);
   await Promise.all(Array.from({ length: 14 }, async () => { while (q.length && !ctl.stop) { const f = q.pop(); try { const r = await fetch(f + '?v=' + v, { cache: 'no-cache' }); if (r.ok) await c.put(f, r); else if (r.status !== 404) bad++; } catch { bad++; if (bad > 40) ctl.stop = true; } done++; if (done % 20 === 0) onp(done / n); } }));
   onp(done / n); return bad;
 }
+const bytesOf = m => m.bytes.graph + m.bytes.map + (m.bytes.shade || 0);
 function offlineUI() {
-  const t = $('s-off'), b = $('s-dl'), M = $('s-meter'), size = man.bytes.graph + man.bytes.map, dl = S.dl;
+  const t = $('s-off'), b = $('s-dl'), M = $('s-meter'), size = bytesOf(man), dl = S.dl;
   if (dl) { M.hidden = false; M.firstChild.style.width = dl.p * 100 + '%'; t.textContent = `${dl.fresh ? 'Getting newer roads' : 'Saving ' + man.region}: ${Math.round(dl.p * 100)}%. Keep the app open.`; b.textContent = 'Pause'; b.onclick = () => { dl.stop = true; }; return; }
   M.hidden = true;
-  if (S.newData && store.get('saved', false)) { t.textContent = `Newer road data is out (${mb(S.newData.bytes.graph + S.newData.bytes.map)}). It downloads by itself on Wi-Fi, or you can get it now.`; b.textContent = 'Update saved roads'; b.onclick = stageRoads; return; }
+  if (S.newData && store.get('saved', false)) { t.textContent = `Newer road data is out (${mb(bytesOf(S.newData))}). It downloads by itself on Wi-Fi, or you can get it now.`; b.textContent = 'Update saved roads'; b.onclick = stageRoads; return; }
   if (store.get('saved', false)) { t.textContent = `All of ${man.region} is saved on this phone. Maps, planning and rerouting work with no signal.`; b.textContent = 'Check for gaps'; b.onclick = download; return; }
   t.textContent = `Starting a trip saves the area around it. To plan anywhere with no signal, save the whole state (${mb(size)}).`; b.textContent = `Save all of ${man.region}`; b.onclick = download;
 }
@@ -489,7 +506,7 @@ async function download() {
 async function saveAround(r) {                 // the map and side streets within a couple of miles of the trip
   if (!navigator.onLine || store.get('saved', false)) return; const want = new Set(['data/places.json']), T = (lon, lat, z) => { const n = 2 ** z, s = Math.sin(lat * Math.PI / 180); return [Math.floor((lon + 180) / 360 * n), Math.floor((.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n)]; };
   let nx = 0; for (let i = 0; i < r.cum.length; i++) { if (r.cum[i] < nx) continue; nx = r.cum[i] + 1500; const lon = r.xy[2 * i], lat = r.xy[2 * i + 1];
-    for (const [dx, dy] of [[0, 0], [.03, 0], [-.03, 0], [0, .03], [0, -.03]]) { for (let z = 5; z <= 12; z++) { const [x, y] = T(lon + dx, lat + dy, z); if (man.map[z] && man.map[z][x] && man.map[z][x].includes(y)) want.add(`data/map/${z}/${x}/${y}.pbf`); } const [x, y] = T(lon + dx, lat + dy, 11); if (man.g2[x + '/' + y]) want.add(`data/g2/${x}/${y}.bin`); } }
+    for (const [dx, dy] of [[0, 0], [.03, 0], [-.03, 0], [0, .03], [0, -.03]]) { for (let z = 5; z <= 12; z++) { const [x, y] = T(lon + dx, lat + dy, z); if (man.map[z] && man.map[z][x] && man.map[z][x].includes(y)) want.add(`data/map/${z}/${x}/${y}.pbf`); if (man.shade && man.shade[z] && man.shade[z][x] && man.shade[z][x].includes(y)) want.add(`data/shade/${z}/${x}/${y}.png`); } const [x, y] = T(lon + dx, lat + dy, 11); if (man.g2[x + '/' + y]) want.add(`data/g2/${x}/${y}.bin`); } }
   try { await fetchAll([...want], () => {}, { stop: false }); } catch { /* the trip still works from memory */ }
 }
 
@@ -499,17 +516,17 @@ async function boot() {
   try { const k = JSON.parse(sessionStorage.getItem('lw.form')); sessionStorage.removeItem('lw.form'); if (k) Object.assign(S, k); } catch { /* nothing kept */ }
   form(); labels();
   try { man = await getManifest(); } catch { $('go-row').innerHTML = '<p class="note warn">The road data hasn’t been built yet, or there’s no signal. Once the build on GitHub finishes, reload this page.</p>'; sheetSize(); return; }
-  initMap(); await startWorker(); buttons(); ends();
+  initMap(); await startWorker(); T.wire(); buttons(); ends();
   const was = store.get('ver', ''); if (!demo && was !== VERSION) { if (was || store.get('view', null)) toast('Updated. ' + NEWS, '', null, 7000); store.set('ver', VERSION); }
   if (demo) { demo.setup(S, { labels, ends, plan, place }); return; }
   const p = navigator.permissions && await navigator.permissions.query({ name: 'geolocation' }).catch(() => null);
   if (!p || p.state === 'granted') locate(true).then(m => { if (m && !S.route && !S.nav && !store.get('view', null)) map.jumpTo({ center: [m.lon, m.lat], zoom: 11 }); });
   const t = store.get('trip', null);
-  if (t && Date.now() - t.t < 12 * 3600e3) {
+  if (!t || Date.now() - t.t >= 12 * 3600e3) T.tidy(); else {
     const el = $('resume'); el.innerHTML = `<span>${t.loop ? 'Pick your loop back up?' : `Still headed to ${esc(t.name)}?`}</span><button class="plain" id="r-no">No</button><button class="plain" id="r-yes" style="background:var(--green);color:#fff">Resume</button>`; el.hidden = false; sheetSize();
-    $('r-no').onclick = () => { store.del('trip'); el.hidden = true; sheetSize(); };
+    $('r-no').onclick = () => { store.del('trip'); el.hidden = true; sheetSize(); T.tidy(); };
     $('r-yes').onclick = async () => { el.hidden = true; try { const { route: r } = await ask('restore', { save: t.save }); Object.assign(r, { name: t.name, loop: t.loop, to: t.to, from: t.from, budget: t.budget }); S.route = r; start(false, r); const m = await locate(); if (m && S.nav) { const q = S.nav.match(m.lat, m.lon, 0, r.meters, m.heading); if (q && q.d < 80) S.nav.pos = q.at; } } catch { toast('Couldn’t bring that trip back. Plan it again.'); store.del('trip'); } };
   }
 }
-self.LWapp = S; boot();
+self.LWapp = Object.assign(S, { T, fix: onFix }); boot();
 })();
